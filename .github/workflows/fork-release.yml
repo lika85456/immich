@@ -1,0 +1,236 @@
+name: Fork Release
+
+on:
+  push:
+    tags: ['v*-chunked.*']
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: 'Push the server image as ghcr.io/<owner>/immich-server:commit-<sha>'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/immich-server
+
+jobs:
+  server:
+    name: Build and push server image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.event_name == 'push' || inputs.push_image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry
+        if: ${{ env.PUSH == 'true' }}
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo 'tags<<EOF'
+            if [[ "$EVENT" == 'push' ]]; then
+              echo "${IMAGE}:${REF_NAME}"
+              echo "${IMAGE}:latest-chunked"
+            else
+              echo "${IMAGE}:commit-${SHA}"
+            fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=immich-server-amd64
+          cache-to: type=gha,scope=immich-server-amd64,mode=max
+          build-args: |
+            BUILD_ID=${{ github.run_id }}
+            BUILD_IMAGE=${{ github.ref_name }}
+            BUILD_SOURCE_REF=${{ github.ref_name }}
+            BUILD_SOURCE_COMMIT=${{ github.sha }}
+            DEVICE=cpu
+
+  android:
+    name: Build and sign Android APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost /usr/local/lib/node_modules
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create the keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ALIAS: ${{ secrets.ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ALIAS" || -z "$ANDROID_KEY_PASSWORD" || -z "$ANDROID_STORE_PASSWORD" ]]; then
+            if [[ "$EVENT" == 'push' ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64, ALIAS, ANDROID_KEY_PASSWORD and ANDROID_STORE_PASSWORD must be set to release"
+              exit 1
+            fi
+            echo "::warning::Signing secrets are missing, the APKs are signed with a debug key"
+            exit 0
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > mobile/android/key.jks
+
+      - name: Rust cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning] only the repository owner can trigger this workflow
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: fork-mobile-rust-${{ runner.os }}-${{ hashFiles('native/crates/native_core_ffi/rust-toolchain.toml', 'native/Cargo.lock', 'mobile/mise.lock') }}
+          restore-keys: |
+            fork-mobile-rust-${{ runner.os }}-
+
+      - name: Gradle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning] only the repository owner can trigger this workflow
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            mobile/android/.gradle
+          key: fork-mobile-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.gradle*', 'mobile/android/gradle/**', 'mobile/pubspec.lock') }}
+          restore-keys: |
+            fork-mobile-gradle-${{ runner.os }}-
+
+      - name: Setup Mise
+        uses: immich-app/devtools/actions/use-mise@caac7f7e4298458a14238959504f411fc6cc7f06 # use-mise-action-v3.2.3
+        with:
+          github_token: ${{ github.token }}
+          working_directory: ./mobile
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: ''
+
+      - name: Install dependencies
+        run: mise //mobile:install:ci
+
+      - name: Perform codegen
+        run: mise //mobile:codegen
+
+      - name: Build APKs
+        working-directory: ./mobile
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          PR_NUMBER: chunked
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          base=$(sed -n 's/^version: \([0-9.]*\)+\([0-9]*\)$/\1 \2/p' pubspec.yaml)
+          read -r upstream_name upstream_code <<< "$base"
+          if [[ "$EVENT" == 'push' ]]; then
+            n=${REF_NAME##*-chunked.}
+            [[ "$n" =~ ^[0-9]+$ && "$n" -lt 100 ]] || { echo "::error::tag must end in -chunked.<0-99>"; exit 1; }
+            build_name="${REF_NAME#v}"
+          else
+            n=0
+            build_name="${upstream_name}-commit.${SHA:0:7}"
+          fi
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64,android-x64 \
+            --build-name "$build_name" --build-number $((upstream_code * 100 + n))
+
+      - name: Verify signatures and rename APKs
+        env:
+          EVENT: ${{ github.event_name }}
+          NAME: ${{ github.event_name == 'push' && github.ref_name || format('commit-{0}', github.sha) }}
+        run: |
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          mkdir -p dist
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            apk="mobile/build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            certs=$("$apksigner" verify --print-certs "$apk")
+            echo "$certs"
+            if [[ "$EVENT" == 'push' ]] && grep -q 'CN=Android Debug' <<< "$certs"; then
+              echo "::error::${apk} is signed with a debug key"
+              exit 1
+            fi
+            cp "$apk" "dist/immich-chunked-${NAME}-${abi}.apk"
+          done
+          (cd dist && sha256sum ./*.apk | tee SHA256SUMS)
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-apks
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub release
+    if: ${{ github.event_name == 'push' }}
+    needs: [server, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-apks
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Server image: \`${IMAGE}:${TAG}\` (also \`${IMAGE}:latest-chunked\`), linux/amd64.
+
+          Android app id: \`app.alextran.immich.prchunked\`. Install the APK for your ABI (most phones: arm64-v8a).
+          EOF
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" dist/*
