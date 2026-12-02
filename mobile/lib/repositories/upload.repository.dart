@@ -9,6 +9,7 @@ import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/infrastructure/repositories/network.repository.dart';
+import 'package:immich_mobile/repositories/chunked_upload.dart';
 import 'package:logging/logging.dart';
 
 final uploadRepositoryProvider = Provider((ref) => UploadRepository());
@@ -82,9 +83,18 @@ class UploadRepository {
 
     try {
       final client = httpClient ?? NetworkRepository.client;
+      final chunked = await sendChunkedUpload(
+        client,
+        endpoint: savedEndpoint,
+        file: file,
+        originalFileName: originalFileName,
+        fields: fields,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+      );
       StreamedResponse response;
       try {
-        response = await client.send(buildRequest());
+        response = chunked ?? await client.send(buildRequest());
       } on RequestAbortedException {
         rethrow;
       } on ClientException catch (error) {
