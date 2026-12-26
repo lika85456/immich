@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Updateable } from 'kysely';
 import { DateTime } from 'luxon';
+import { readFile } from 'node:fs/promises';
 import { SALT_ROUNDS } from 'src/constants.js';
 import { StorageCore } from 'src/cores/storage.core.js';
 import { OnEvent, OnJob } from 'src/decorators.js';
@@ -13,6 +14,7 @@ import { CreateProfileImageResponseDto } from 'src/dtos/user-profile.dto.js';
 import { UserAdminResponseDto, UserResponseDto, UserUpdateMeDto, mapUser, mapUserAdmin } from 'src/dtos/user.dto.js';
 import { CacheControl, JobName, JobStatus, QueueName, StorageFolder, UserMetadataKey } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { UserFindOptions } from 'src/repositories/user.repository.js';
 import { UserTable } from 'src/schema/tables/user.table.js';
 import { BaseService } from 'src/services/base.service.js';
@@ -111,7 +113,7 @@ export class UserService extends BaseService {
         { media: this.mediaRepository, crypto: this.cryptoRepository, storageCore: this.storageCore },
         config,
         auth.user.id,
-        file.path,
+        mediaBucket ? await readFile(file.path) : file.path,
       );
     } catch (error) {
       await this.jobRepository.queue({ name: JobName.FileDelete, data: { files: [file.path] } });

@@ -3,6 +3,8 @@ import { compareSync, hash } from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { createHash, createPublicKey, createVerify, randomBytes, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import type { Readable } from 'node:stream';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 
 @Injectable()
 export class CryptoRepository {
@@ -48,7 +50,10 @@ export class CryptoRepository {
   hashFile(filepath: string | Buffer): Promise<Buffer> {
     return new Promise<Buffer>((resolve, reject) => {
       const hash = createHash('sha1');
-      const stream = createReadStream(filepath);
+      const stream: Readable =
+        typeof filepath === 'string' && mediaBucket?.manages(filepath)
+          ? mediaBucket.stream(filepath)
+          : createReadStream(filepath);
       stream.on('error', (error) => reject(error));
       stream.on('data', (chunk) => hash.update(chunk));
       stream.on('end', () => resolve(hash.digest()));

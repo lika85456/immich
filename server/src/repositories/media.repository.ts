@@ -25,6 +25,7 @@ import {
   RawExtractedFormat,
 } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { mediaBucket, writeMedia } from 'src/repositories/media-bucket.js';
 import type {
   Bitmap,
   DecodeToBufferOptions,
@@ -78,6 +79,7 @@ export class MediaRepository {
   @returns ExtractResult if succeeded, or null if failed
   */
   async extract(input: string): Promise<ExtractResult | null> {
+    await using source = await mediaBucket?.acquire(input);
     for (const { tag, format } of [
       { tag: 'JpgFromRaw2', format: RawExtractedFormat.Jpeg },
       { tag: 'JpgFromRaw', format: RawExtractedFormat.Jpeg },
@@ -85,7 +87,7 @@ export class MediaRepository {
       { tag: 'PreviewImage', format: RawExtractedFormat.Jpeg },
     ]) {
       try {
-        const buffer = await exiftool.extractBinaryTagToBuffer(tag, input);
+        const buffer = await exiftool.extractBinaryTagToBuffer(tag, source?.path ?? input);
         this.logger.debug(`Successfully extracted ${tag} buffer from image`);
         return { buffer, format };
       } catch (error: any) {
@@ -122,10 +124,15 @@ export class MediaRepository {
         'Orientation#': tags.orientation ? Number(tags.orientation) : undefined,
       };
 
-      await exiftool.write(output, tagsToWrite, {
-        ignoreMinorErrors: true,
-        writeArgs: ['-overwrite_original'],
-      });
+      await writeMedia(
+        output,
+        (target) =>
+          exiftool.write(target, tagsToWrite, {
+            ignoreMinorErrors: true,
+            writeArgs: ['-overwrite_original'],
+          }),
+        true,
+      );
       return true;
     } catch (error: any) {
       this.logger.warn(`Could not write exif data to image: ${error.message}`);
@@ -135,13 +142,24 @@ export class MediaRepository {
 
   async copyTagGroup(tagGroup: string, source: string, target: string): Promise<boolean> {
     try {
-      await exiftool.write(
+      await using original = await mediaBucket?.acquire(source);
+      await writeMedia(
         target,
-        {},
-        {
-          ignoreMinorErrors: true,
-          writeArgs: ['-TagsFromFile', source, `-${tagGroup}:all>${tagGroup}:all`, '-overwrite_original'],
-        },
+        (output) =>
+          exiftool.write(
+            output,
+            {},
+            {
+              ignoreMinorErrors: true,
+              writeArgs: [
+                '-TagsFromFile',
+                original?.path ?? source,
+                `-${tagGroup}:all>${tagGroup}:all`,
+                '-overwrite_original',
+              ],
+            },
+          ),
+        true,
       );
       return true;
     } catch (error: any) {
@@ -151,7 +169,10 @@ export class MediaRepository {
   }
 
   async decodeImage(input: string | Buffer, options: DecodeToBufferOptions): Promise<Bitmap> {
-    const decoded = await this.getImageDecodingPipeline(input, options).raw().toBuffer({ resolveWithObject: true });
+    await using source = typeof input === 'string' ? await mediaBucket?.acquire(input) : undefined;
+    const decoded = await this.getImageDecodingPipeline(source?.path ?? input, options)
+      .raw()
+      .toBuffer({ resolveWithObject: true });
     return await this.transform(decoded, options);
   }
 
@@ -180,15 +201,17 @@ export class MediaRepository {
 
   async generateThumbnail(image: Bitmap, options: GenerateThumbnailOptions, output: string): Promise<void> {
     const transformed = await this.transform(image, options);
-    await this.tag(transformed, options.colorspace)
-      .toFormat(options.format, {
-        quality: options.quality,
-        // this is default in libvips (except the threshold is 90), but we need to set it manually in sharp
-        chromaSubsampling: options.quality >= 80 ? '4:4:4' : '4:2:0',
-        progressive: options.progressive,
-        decodingTier: options.decodingTier,
-      })
-      .toFile(output);
+    await writeMedia(output, (target) =>
+      this.tag(transformed, options.colorspace)
+        .toFormat(options.format, {
+          quality: options.quality,
+          // this is default in libvips (except the threshold is 90), but we need to set it manually in sharp
+          chromaSubsampling: options.quality >= 80 ? '4:4:4' : '4:2:0',
+          progressive: options.progressive,
+          decodingTier: options.decodingTier,
+        })
+        .toFile(target),
+    );
   }
 
   private getImageDecodingPipeline(input: string | Buffer, options: DecodeToBufferOptions) {
@@ -254,7 +277,8 @@ export class MediaRepository {
   }
 
   async probe(input: string, options?: ProbeOptions): Promise<VideoInfo> {
-    const results = await probe(input, options?.countFrames ? ['-count_packets'] : []); // gets frame count quickly: https://stackoverflow.com/a/28376817
+    await using source = await mediaBucket?.acquire(input);
+    const results = await probe(source?.path ?? input, options?.countFrames ? ['-count_packets'] : []); // gets frame count quickly: https://stackoverflow.com/a/28376817
     return {
       format: {
         formatName: results.format.format_name,
@@ -308,7 +332,12 @@ export class MediaRepository {
   Needed for accurate segments, especially when remuxing, seeking and/or VFR is involved.
   Scanning packets for keyframes in JS is much faster than -skip_frame nokey since it avoids decoding the video.
   */
-  probePackets(input: string, streamIndex: number): Promise<VideoPacketInfo | null> {
+  async probePackets(input: string, streamIndex: number): Promise<VideoPacketInfo | null> {
+    await using source = await mediaBucket?.acquire(input);
+    return await this.probeLocalPackets(source?.path ?? input, streamIndex);
+  }
+
+  private probeLocalPackets(input: string, streamIndex: number): Promise<VideoPacketInfo | null> {
     const ffprobe = spawn(
       'ffprobe',
       [
@@ -395,7 +424,16 @@ export class MediaRepository {
     });
   }
 
-  transcode(input: string, output: string | Writable, options: TranscodeCommand): Promise<void> {
+  async transcode(input: string, output: string | Writable, options: TranscodeCommand): Promise<void> {
+    await using source = await mediaBucket?.acquire(input);
+    const localInput = source?.path ?? input;
+    if (typeof output === 'string') {
+      return await writeMedia(output, (target) => this.transcodeLocal(localInput, target, options));
+    }
+    return await this.transcodeLocal(localInput, output, options);
+  }
+
+  private transcodeLocal(input: string, output: string | Writable, options: TranscodeCommand): Promise<void> {
     if (!options.twoPass) {
       return new Promise((resolve, reject) => {
         this.configureFfmpegCall(input, output, options)
@@ -434,7 +472,12 @@ export class MediaRepository {
   }
 
   async getImageMetadata(input: string | Buffer): Promise<ImageDimensions & { isTransparent: boolean }> {
-    const { width = 0, height = 0, hasAlpha = false } = await sharp(input, { unlimited: true }).metadata();
+    await using source = typeof input === 'string' ? await mediaBucket?.acquire(input) : undefined;
+    const {
+      width = 0,
+      height = 0,
+      hasAlpha = false,
+    } = await sharp(source?.path ?? input, { unlimited: true }).metadata();
     return { width, height, isTransparent: hasAlpha };
   }
 

@@ -16,6 +16,7 @@ import { StorageCore } from 'src/cores/storage.core.js';
 import { OnEvent, OnJob } from 'src/decorators.js';
 import { DatabaseLock, ImmichWorker, JobName, QueueName, TranscodeTarget } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { VideoInterfaces } from 'src/types.js';
 import { isVideoStreamSessionPkConstraint } from 'src/utils/database.js';
@@ -235,10 +236,15 @@ export class TranscodingService extends BaseService {
       await this.failSession(session, `Failed to start transcode: ${error?.message ?? 'unknown error'}`);
       return;
     }
+    const source = await mediaBucket?.acquire(asset.originalPath);
+    if (session.variantIndex !== variantIndex || session.startSegment !== startSegment) {
+      await source?.[Symbol.asyncDispose]();
+      return;
+    }
     const args = config.getHlsCommand(
       {
         initFilename: 'init.mp4',
-        inputPath: asset.originalPath,
+        inputPath: source?.path ?? asset.originalPath,
         packetCount: asset.packets.packetCount,
         playlistFilename: join(variantDir, 'playlist.m3u8'),
         seekSeconds,
@@ -256,6 +262,9 @@ export class TranscodingService extends BaseService {
       `Starting HLS transcode for asset ${session.assetId} variant ${variantIndex} with command: ffmpeg ${args.join(' ')}`,
     );
     const process = this.processRepository.spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (source) {
+      process.once('close', () => void source[Symbol.asyncDispose]().catch((error) => this.logger.error(error)));
+    }
     this.attachProcessHandlers(process, session, variantIndex);
     return process;
   }

@@ -28,6 +28,7 @@ import {
   StorageFolder,
 } from 'src/enum.js';
 import { AuthRequest } from 'src/middleware/auth.guard.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { UploadFile, UploadRequest } from 'src/types.js';
 import { requireUploadAccess } from 'src/utils/access.js';
@@ -161,6 +162,14 @@ export class AssetMediaService extends BaseService {
         );
       }
 
+      if (mediaBucket) {
+        const modified = new Date(dto.fileModifiedAt);
+        await mediaBucket.publish(file.originalPath, file.originalPath, modified);
+        if (sidecarFile) {
+          await mediaBucket.publish(sidecarFile.originalPath, sidecarFile.originalPath, modified);
+        }
+      }
+
       asset = await this.assetRepository.create({
         ownerId: auth.user.id,
         libraryId: null,
@@ -191,9 +200,13 @@ export class AssetMediaService extends BaseService {
           path: sidecarFile.originalPath,
           type: AssetFileType.Sidecar,
         });
-        await this.storageRepository.utimes(sidecarFile.originalPath, new Date(), new Date(dto.fileModifiedAt));
+        if (!mediaBucket) {
+          await this.storageRepository.utimes(sidecarFile.originalPath, new Date(), new Date(dto.fileModifiedAt));
+        }
       }
-      await this.storageRepository.utimes(file.originalPath, new Date(), new Date(dto.fileModifiedAt));
+      if (!mediaBucket) {
+        await this.storageRepository.utimes(file.originalPath, new Date(), new Date(dto.fileModifiedAt));
+      }
       await this.assetRepository.upsertExif({
         exif: { assetId: asset.id, fileSizeInByte: file.size },
         lockedPropertiesBehavior: 'override',

@@ -576,7 +576,7 @@ export class LibraryService extends BaseService {
       status: AssetStatus;
       fileModifiedAt: Date;
     },
-    stat: Stats | null,
+    stat: Pick<Stats, 'mtime'> | null,
   ): AssetSyncResult {
     if (!stat) {
       // File not found on disk or permission error

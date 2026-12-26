@@ -2,9 +2,11 @@ import { NotFoundException, StreamableFile } from '@nestjs/common';
 import { NextFunction, Response } from 'express';
 import { access, constants } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { CacheControl } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { ImmichReadStream } from 'src/repositories/storage.repository.js';
 import { onRouteError } from 'src/utils/logger.js';
 
@@ -57,7 +59,10 @@ export const sendFile = async (
   try {
     const file = await handler();
 
-    await access(file.path, constants.R_OK);
+    const bucket = mediaBucket?.manages(file.path) ? mediaBucket : undefined;
+    if (!bucket) {
+      await access(file.path, constants.R_OK);
+    }
 
     const cacheControlHeader = cacheControlHeaders[file.cacheControl];
     if (cacheControlHeader) {
@@ -70,6 +75,43 @@ export const sendFile = async (
       res.header('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(file.fileName)}`);
     }
 
+    if (bucket) {
+      if (res.req.get('x-immich-delegate-media') === '1') {
+        res.header('X-Immich-Object-Key', encodeURIComponent(bucket.key(file.path)));
+        res.end();
+        return;
+      }
+
+      const headers = new Headers();
+      for (const name of ['range', 'if-none-match', 'if-modified-since', 'if-match']) {
+        const value = res.req.get(name);
+        if (value) {
+          headers.set(name, value);
+        }
+      }
+      const response = await bucket.get(
+        file.path,
+        { method: res.req.method === 'HEAD' ? 'HEAD' : 'GET', headers },
+        [304, 412, 416],
+      );
+      res.status(response.status);
+      for (const name of ['accept-ranges', 'content-length', 'content-range', 'etag', 'last-modified']) {
+        const value = response.headers.get(name);
+        if (value) {
+          res.header(name, value);
+        }
+      }
+      if (!response.body || !response.ok) {
+        await response.body?.cancel();
+        if (!response.ok) {
+          res.removeHeader('Content-Length');
+        }
+        res.end();
+        return;
+      }
+      await pipeline(response.body, res);
+      return;
+    }
     return await _sendFile(file.path, { dotfiles: 'allow' });
   } catch (error: Error | any) {
     const { canWrite } = onRouteError(undefined, res, error, logger);

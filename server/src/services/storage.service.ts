@@ -12,6 +12,7 @@ import {
   StorageFolder,
   SystemMetadataKey,
 } from 'src/enum.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobOf, SystemFlags } from 'src/types.js';
 import { ImmichStartupError } from 'src/utils/misc.js';
@@ -29,6 +30,7 @@ export class StorageService extends BaseService {
   @OnEvent({ name: 'AppBootstrap', priority: BootstrapEventPriority.StorageService })
   async onBootstrap() {
     StorageCore.setMediaLocation(this.detectMediaLocation());
+    await mediaBucket?.initialize();
 
     await this.databaseRepository.withLock(DatabaseLock.SystemFileMounts, async () => {
       const flags =
@@ -46,6 +48,9 @@ export class StorageService extends BaseService {
       try {
         // check each folder exists and is writable
         for (const folder of Object.values(StorageFolder)) {
+          if (mediaBucket) {
+            this.storageRepository.mkdirSync(StorageCore.getBaseFolder(folder));
+          }
           if (!flags.mountChecks[folder]) {
             this.logger.log(`Writing initial mount file for the ${folder} folder`);
             await this.createMountFile(folder);
@@ -130,6 +135,9 @@ export class StorageService extends BaseService {
       try {
         await this.storageRepository.unlink(file);
       } catch (error: any) {
+        if (mediaBucket?.manages(file)) {
+          throw error;
+        }
         this.logger.warn('Unable to remove file from disk', error);
       }
     }

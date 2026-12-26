@@ -10,6 +10,7 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  openAsBlob,
   watch,
 } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -19,6 +20,7 @@ import { createGunzip, createGzip } from 'node:zlib';
 import picomatch from 'picomatch';
 import { CrawlOptionsDto, WalkOptionsDto } from 'src/dtos/library.dto.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 
 export interface WatchEvents {
@@ -56,10 +58,17 @@ export class StorageRepository {
   }
 
   realpath(filepath: string) {
-    return fs.realpath(filepath);
+    return mediaBucket?.manages(filepath) ? Promise.resolve(path.resolve(filepath)) : fs.realpath(filepath);
   }
 
-  readdir(folder: string): Promise<string[]> {
+  async readdir(folder: string): Promise<string[]> {
+    if (mediaBucket?.manages(folder)) {
+      const entries = new Set<string>();
+      for await (const file of mediaBucket.list(folder)) {
+        entries.add(path.relative(folder, file).split('/', 1)[0]);
+      }
+      return [...entries];
+    }
     return fs.readdir(folder);
   }
 
@@ -67,15 +76,28 @@ export class StorageRepository {
     return fs.readdir(folder, { withFileTypes: true });
   }
 
-  copyFile(source: string, target: string) {
+  async copyFile(source: string, target: string) {
+    if (mediaBucket?.manages(source)) {
+      if (mediaBucket.manages(target)) {
+        return mediaBucket.copy(source, target);
+      }
+      await using local = await mediaBucket.acquire(source);
+      return fs.copyFile(local!.path, target);
+    }
+    if (mediaBucket?.manages(target)) {
+      return mediaBucket.put(target, await openAsBlob(source));
+    }
     return fs.copyFile(source, target);
   }
 
   stat(filepath: string) {
-    return fs.stat(filepath);
+    return mediaBucket?.manages(filepath) ? mediaBucket.stat(filepath) : fs.stat(filepath);
   }
 
   createFile(filepath: string, buffer: Buffer) {
+    if (mediaBucket?.manages(filepath)) {
+      return mediaBucket.put(filepath, buffer, new Date(), true);
+    }
     return fs.writeFile(filepath, buffer, { flag: 'wx' });
   }
 
@@ -84,14 +106,30 @@ export class StorageRepository {
   }
 
   createOrOverwriteFile(filepath: string, buffer: Buffer) {
+    if (mediaBucket?.manages(filepath)) {
+      return mediaBucket.put(filepath, buffer);
+    }
     return fs.writeFile(filepath, buffer, { flag: 'w' });
   }
 
   overwriteFile(filepath: string, buffer: Buffer) {
+    if (mediaBucket?.manages(filepath)) {
+      return mediaBucket.put(filepath, buffer);
+    }
     return fs.writeFile(filepath, buffer, { flag: 'r+' });
   }
 
-  rename(source: string, target: string) {
+  async rename(source: string, target: string) {
+    if (mediaBucket?.manages(target)) {
+      if (!mediaBucket.manages(source)) {
+        return mediaBucket.publish(target, source);
+      }
+      if (source !== target) {
+        await mediaBucket.copy(source, target);
+        await mediaBucket.delete(source);
+      }
+      return;
+    }
     return fs.rename(source, target);
   }
 
@@ -103,7 +141,13 @@ export class StorageRepository {
     const archive = new ZipArchive({ store: true });
 
     const addFile = (input: string, filename: string) => {
-      archive.file(input, { name: filename, mode: 0o644 });
+      if (mediaBucket?.manages(input)) {
+        const stream = mediaBucket.stream(input);
+        stream.on('error', (error) => archive.destroy(error));
+        archive.append(stream, { name: filename, mode: 0o644 });
+      } else {
+        archive.file(input, { name: filename, mode: 0o644 });
+      }
     };
 
     const finalize = () => archive.finalize();
@@ -120,20 +164,37 @@ export class StorageRepository {
   }
 
   createPlainReadStream(filepath: string): Readable {
-    return createReadStream(filepath);
+    return mediaBucket?.manages(filepath) ? mediaBucket.stream(filepath) : createReadStream(filepath);
   }
 
   async createReadStream(filepath: string, mimeType?: string | null): Promise<ImmichReadStream> {
-    const { size } = await fs.stat(filepath);
-    await fs.access(filepath, constants.R_OK);
+    const { size } = await this.stat(filepath);
+    if (!mediaBucket?.manages(filepath)) {
+      await fs.access(filepath, constants.R_OK);
+    }
     return {
-      stream: createReadStream(filepath),
+      stream: this.createPlainReadStream(filepath),
       length: size,
       type: mimeType || undefined,
     };
   }
 
   async readFile(filepath: string, options?: ReadOptionsWithBuffer<Buffer>): Promise<Buffer> {
+    if (mediaBucket?.manages(filepath)) {
+      const start = Number(options?.position ?? 0);
+      const length = options?.length ?? options?.buffer?.length;
+      const headers = new Headers();
+      if (length !== undefined) {
+        headers.set('range', `bytes=${start}-${start + length - 1}`);
+      }
+      const response = await mediaBucket.get(filepath, { headers });
+      const data = Buffer.from(await response.arrayBuffer());
+      if (options?.buffer) {
+        data.copy(options.buffer, options.offset ?? 0);
+        return options.buffer;
+      }
+      return data;
+    }
     // read a slice
     if (options) {
       const file = await fs.open(filepath);
@@ -150,11 +211,14 @@ export class StorageRepository {
   }
 
   async readJsonFile<T>(filepath: string): Promise<T> {
-    const file = await fs.readFile(filepath, 'utf8');
-    return JSON.parse(file) as T;
+    const file = await this.readFile(filepath);
+    return JSON.parse(file.toString('utf8')) as T;
   }
 
   async checkFileExists(filepath: string, mode = constants.F_OK): Promise<boolean> {
+    if (mediaBucket?.manages(filepath)) {
+      return mediaBucket.exists(filepath);
+    }
     try {
       await fs.access(filepath, mode);
       return true;
@@ -164,6 +228,11 @@ export class StorageRepository {
   }
 
   async unlink(file: string) {
+    if (mediaBucket?.manages(file)) {
+      await mediaBucket.delete(file);
+      await fs.rm(file, { force: true });
+      return;
+    }
     try {
       await fs.unlink(file);
     } catch (error) {
@@ -176,6 +245,11 @@ export class StorageRepository {
   }
 
   async unlinkDir(folder: string, options: { recursive?: boolean; force?: boolean }) {
+    if (options.recursive && mediaBucket?.manages(folder)) {
+      for await (const file of mediaBucket.list(folder)) {
+        await mediaBucket.delete(file);
+      }
+    }
     await fs.rm(folder, { ...options, maxRetries: 5, retryDelay: 100 });
   }
 
@@ -245,6 +319,27 @@ export class StorageRepository {
 
   async *walk(walkOptions: WalkOptionsDto): AsyncGenerator<string[]> {
     const { pathsToCrawl, exclusionPatterns, includeHidden } = walkOptions;
+    if (mediaBucket && pathsToCrawl.every((folder) => mediaBucket?.manages(folder))) {
+      const excluded = picomatch(exclusionPatterns ?? [], { dot: true, nocase: true });
+      let batch: string[] = [];
+      for (const folder of pathsToCrawl) {
+        for await (const file of mediaBucket.list(folder)) {
+          if (excluded(file) || (!includeHidden && file.includes('/.')) || !mimeTypes.isAsset(file)) {
+            continue;
+          }
+          batch.push(file);
+          if (batch.length < walkOptions.take) {
+            continue;
+          }
+          yield batch;
+          batch = [];
+        }
+      }
+      if (batch.length > 0) {
+        yield batch;
+      }
+      return;
+    }
     if (pathsToCrawl.length === 0) {
       async function* emptyGenerator() {}
       return emptyGenerator();

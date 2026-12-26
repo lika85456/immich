@@ -670,7 +670,12 @@ export class MetadataService extends BaseService {
     return asset.type === AssetType.Image && !!(tags.MotionPhoto || tags.MicroVideo);
   }
 
-  private async applyMotionPhotos(asset: Asset, tags: ImmichTags, dates: Dates, stats: Stats) {
+  private async applyMotionPhotos(
+    asset: Asset,
+    tags: ImmichTags,
+    dates: Dates,
+    stats: Pick<Stats, 'size' | 'mtime' | 'mtimeMs' | 'birthtimeMs'>,
+  ) {
     const isMotionPhoto = tags.MotionPhoto;
     const isMicroVideo = tags.MicroVideo;
     const videoOffset = tags.MicroVideoOffset;
@@ -1014,7 +1019,7 @@ export class MetadataService extends BaseService {
   private getDates(
     asset: { id: string; originalPath: string; fileCreatedAt: Date },
     exifTags: ImmichTags,
-    stats: Stats,
+    stats: Pick<Stats, 'size' | 'mtime' | 'mtimeMs' | 'birthtimeMs'>,
   ) {
     const result = firstDateTime(exifTags);
     const tag = result?.tag;
