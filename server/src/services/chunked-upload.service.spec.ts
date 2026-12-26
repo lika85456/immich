@@ -67,6 +67,7 @@ describe(ChunkedUploadService.name, () => {
 
   afterEach(async () => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     await rm(mediaLocation, { recursive: true, force: true });
   });
 
@@ -196,6 +197,29 @@ describe(ChunkedUploadService.name, () => {
   });
 
   describe('finish', () => {
+    it('retries bucket publication without retransmitting the original or sidecar', async () => {
+      vi.stubEnv('IMMICH_MEDIA_BUCKET', 'test');
+      const buffer = Buffer.from('<xmpmeta/>');
+      const sidecar = { size: buffer.length, checksum: createHash('sha1').update(buffer).digest('hex') };
+      await uploadAll();
+      await sut.putChunk(auth, id, { offset: 0, length: sidecar.size, sidecar: true, body: Readable.from([buffer]) });
+      const dto = { ...finishDto(), sidecar };
+      vi.mocked(assetMedia.uploadAsset).mockImplementationOnce(async (_auth, _dto, file) => {
+        await rm(file.originalPath);
+        throw new Error('sidecar publication failed');
+      });
+      await expect(sut.finish(auth, id, dto)).rejects.toThrow('sidecar publication failed');
+      await expect(readFile(partPath())).resolves.toEqual(data);
+      await expect(readFile(`${partPath()}.xmp.part`)).resolves.toEqual(buffer);
+      const failed = vi.mocked(assetMedia.uploadAsset).mock.calls[0];
+      await expect(stat(failed[3]!.originalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(sut.finish(auth, id, dto)).resolves.toMatchObject({ id: assetId });
+      await expect(sut.finish(auth, id, dto)).resolves.toMatchObject({ id: assetId });
+      expect(assetMedia.uploadAsset).toHaveBeenCalledTimes(2);
+      await expect(stat(partPath())).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(stat(`${partPath()}.xmp.part`)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     it('should validate the XMP sidecar and pass both staged files through the normal upload path', async () => {
       const buffer = Buffer.from('<xmpmeta/>');
       const sidecar = { size: buffer.length, checksum: createHash('sha1').update(buffer).digest('hex') };

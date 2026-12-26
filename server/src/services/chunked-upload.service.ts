@@ -9,7 +9,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { readdir, rename, stat, statfs, unlink } from 'node:fs/promises';
+import { link, readdir, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -125,6 +125,28 @@ export class ChunkedUploadService {
       return await this.withLock(path, async () => {
         const file = await this.prepareFile(auth, path, dto, false);
         const sidecar = dto.sidecar ? await this.prepareFile(auth, this.sidecarPath(path), dto, true) : undefined;
+        if (process.env.IMMICH_MEDIA_BUCKET) {
+          const staged = new Map([[path, file.originalPath]]);
+          if (sidecar) {
+            staged.set(this.sidecarPath(path), sidecar.originalPath);
+          }
+          const linked: string[] = [];
+          try {
+            for (const [part, upload] of staged) {
+              await link(part, upload);
+              linked.push(upload);
+            }
+            const result = await this.assetMediaService.uploadAsset(auth, dto.fields, file, sidecar);
+            consumed = true;
+            return result;
+          } finally {
+            for (const temporary of consumed ? staged.keys() : linked) {
+              await rm(temporary, { force: true }).catch((error) =>
+                this.logger.warn(`Failed to remove staging link: ${error}`),
+              );
+            }
+          }
+        }
         if (sidecar) {
           await rename(this.sidecarPath(path), sidecar.originalPath);
         }
