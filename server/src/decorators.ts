@@ -28,7 +28,7 @@ export const UpdatedAtTrigger = (name: string) =>
 // maximum number of parameters is 65535. Any query that tries to bind more than that (e.g. searching
 // by a list of IDs) requires splitting the query into multiple chunks.
 // We are rounding down this limit, as queries commonly include other filters and parameters.
-export const DATABASE_PARAMETER_CHUNK_SIZE = 65_500;
+export const DATABASE_PARAMETER_CHUNK_SIZE = process.env.IMMICH_MEDIA_BUCKET ? 10_000 : 65_500;
 
 /**
 Chunks an array or set into smaller collections of the same type and specified size.

@@ -47,21 +47,24 @@ import {
 } from 'src/repositories/search.repository.js';
 import { DB } from 'src/schema/index.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import { ImmichSqliteDialect } from 'src/sqlite/dialect.js';
 import type { AudioStreamInfo, VectorExtension, VideoFormat, VideoPacketInfo, VideoStreamInfo } from 'src/types.js';
 import { fromChecksum } from 'src/utils/request.js';
 
 export const getKyselyConfig = (connection: DatabaseConnectionParams): KyselyConfig => {
   return {
-    dialect: new PostgresJSDialect({
-      postgres: createPostgres({
-        connection,
-        onNotice: (notice: Notice) => {
-          if (notice['severity'] !== 'NOTICE') {
-            console.warn('Postgres notice:', notice);
-          }
-        },
-      }),
-    }),
+    dialect: process.env.IMMICH_MEDIA_BUCKET
+      ? new ImmichSqliteDialect()
+      : new PostgresJSDialect({
+          postgres: createPostgres({
+            connection,
+            onNotice: (notice: Notice) => {
+              if (notice['severity'] !== 'NOTICE') {
+                console.warn('Postgres notice:', notice);
+              }
+            },
+          }),
+        }),
     log(event) {
       if (event.level !== 'error') {
         return;
@@ -85,7 +88,8 @@ const uniqueIds = (ids: string[]) => [...new Set(ids)];
 
 export const asUuid = (id: string | Expression<string>) => sql<string>`${id}::uuid`;
 
-export const anyUuid = (ids: string[]) => sql<string>`any(${`{${ids}}`}::uuid[])`;
+export const anyUuid = (ids: string[]) =>
+  process.env.IMMICH_MEDIA_BUCKET ? sql<string>`any(${JSON.stringify(ids)})` : sql<string>`any(${`{${ids}}`}::uuid[])`;
 
 export const unnest = (array: string[]) => sql<Record<string, string>>`unnest(array[${sql.join(array)}]::text[])`;
 

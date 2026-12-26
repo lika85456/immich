@@ -1,7 +1,7 @@
 import { CallContext, Plugin as ExtismPlugin, newPlugin } from '@extism/extism';
 import { Injectable } from '@nestjs/common';
 import { Pool, createPool } from 'generic-pool';
-import type { Insertable, Kysely } from 'kysely';
+import { sql, type Insertable, type Kysely, type SqlBool } from 'kysely';
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
 import { InjectKysely } from 'nestjs-kysely';
 import { columns } from 'src/database.js';
@@ -136,7 +136,11 @@ export class PluginRepository {
       .$if(!!dto.id, (qb) => qb.where('plugin_method.id', '=', dto.id!))
       .$if(!!dto.name, (qb) => qb.where('plugin_method.name', '=', dto.name!))
       .$if(!!dto.title, (qb) => qb.where('plugin_method.title', '=', dto.title!))
-      .$if(!!dto.type, (qb) => qb.where('plugin_method.types', '@>', [dto.type!]))
+      .$if(!!dto.type, (qb) =>
+        process.env.IMMICH_MEDIA_BUCKET
+          ? qb.where(sql<SqlBool>`exists (select 1 from json_each(plugin_method.types) where value = ${dto.type})`)
+          : qb.where('plugin_method.types', '@>', [dto.type!]),
+      )
       .$if(!!dto.description, (qb) => qb.where('plugin_method.description', '=', dto.description!))
       .$if(!!dto.pluginVersion, (qb) => qb.where('plugin.version', '=', dto.pluginVersion!))
       .$if(!!dto.pluginName, (qb) => qb.where('plugin.name', '=', dto.pluginName!))
@@ -181,7 +185,15 @@ export class PluginRepository {
         initialMethods.length > 0
           ? await tx
               .insertInto('plugin_method')
-              .values(initialMethods.map((method) => ({ ...method, pluginId: plugin.id })))
+              .values(
+                initialMethods.map((method) => ({
+                  ...method,
+                  pluginId: plugin.id,
+                  hostFunctions: method.hostFunctions ?? false,
+                  allowedHosts: method.allowedHosts ?? [],
+                  uiHints: method.uiHints ?? [],
+                })),
+              )
               .onConflict((oc) =>
                 oc.columns(['pluginId', 'name']).doUpdateSet(({ ref }) => ({
                   pluginId: ref('excluded.pluginId'),
