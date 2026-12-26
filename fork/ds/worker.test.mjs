@@ -84,6 +84,37 @@ test('streams a PUT before the client finishes sending and preserves retry offse
   assert.deepEqual(received, part);
 });
 
+test(
+  'a duplicate response before the multipart body completes cannot stall the next check',
+  { timeout: 10_000 },
+  async (t) => {
+    let duplicateSocket;
+    const { url } = await setup(t, async (req, res) => {
+      if (req.url === '/main/api/assets') {
+        duplicateSocket = req.socket;
+        assert.equal(req.headers.connection, 'close');
+        res.end('duplicate');
+        return;
+      }
+      assert.notEqual(req.socket, duplicateSocket);
+      assert.equal((await buffer(req)).toString(), 'check');
+      res.end('ok');
+    });
+    const sender = request(url + '/api/assets', {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data; boundary=example', 'content-length': '1000000' },
+    });
+    t.after(() => sender.destroy());
+    const reply = once(sender, 'response');
+    sender.write('partial');
+    const [response] = await reply;
+    assert.equal((await buffer(response)).toString(), 'duplicate');
+    sender.end(Buffer.alloc(1_000_000 - 7));
+    const next = await fetch(url + '/api/assets/bulk-upload-check', { method: 'POST', body: 'check' });
+    assert.equal(await next.text(), 'ok');
+  },
+);
+
 test('disconnecting an uploader closes its upstream stream', { timeout: 10_000 }, async (t) => {
   const started = Promise.withResolvers();
   const closed = Promise.withResolvers();

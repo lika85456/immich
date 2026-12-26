@@ -38,7 +38,8 @@ function coreRequest(core, req, upgrade = false) {
   } else if (req.method === 'GET' || req.method === 'HEAD') {
     headers['x-immich-delegate-media'] = '1';
   }
-  return request(core, { method: req.method, path: '/main' + req.url, headers });
+  const multipart = /^multipart\/form-data\b/i.test(headers['content-type'] ?? '');
+  return request(core, { method: req.method, path: '/main' + req.url, headers, agent: multipart ? false : undefined });
 }
 
 function mediaReader(binding) {
@@ -128,9 +129,18 @@ export function gateway(core, binding) {
       }
     };
     const upstream = coreRequest(core, req);
-    res.on('close', () => upstream.destroy());
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        upstream.destroy();
+      }
+    });
     upstream.on('error', fail);
     upstream.on('response', (response) => {
+      if (!req.complete) {
+        req.unpipe(upstream);
+        req.resume();
+        response.once('end', () => upstream.destroy());
+      }
       const headers = endToEnd(response.headers);
       const key = response.headers['x-immich-object-key'];
       if (key && response.statusCode === 200 && (req.method === 'GET' || req.method === 'HEAD')) {
