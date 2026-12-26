@@ -42,6 +42,7 @@ Omit `--groups` to run everything. Each group creates its own fixtures. JSON lin
 | events | Authenticated Socket.IO connection, correlated upload, trash and restore events |
 | ml | Image embedding retrieval, text search and people API availability |
 | ocr | Rendered word recognition, confidence and OCR search |
+| account | Preference isolation, profile picture creation, replacement and deletion, image statistics and calendar counts, PIN setup, change and reset, locked folder visibility and original downloads |
 | performance | Concurrent uploads, duplicate races and mixed asset, metadata search, timeline and thumbnail reads |
 
 Before removing accounts the verifier waits for active and waiting jobs to drain and checks for increases in failed job counts. Run on a dedicated installation since these counts cover all users.

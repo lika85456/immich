@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import secrets
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -413,6 +414,86 @@ def ocr(ctx):
     return {"ocr_s": round(time.monotonic() - start, 2)}
 
 
+def account(ctx):
+    api = ctx.api
+    me = api.get("/users/me")
+    check(not me["isAdmin"], "ordinary account required")
+    preferences = "/users/me/preferences"
+    previous = api.get(preferences)
+    ratings = {"enabled": not previous["ratings"]["enabled"]}
+    api.call("PUT", preferences, {"ratings": ratings})
+    check(api.get(preferences) == previous | {"ratings": ratings}, "preference update changed unrelated settings")
+    api.call("PUT", preferences, {"ratings": previous["ratings"]})
+    check(api.get(preferences) == previous, "preference reset")
+
+    profile = "/users/profile-image"
+    avatar = f"/users/{me['id']}/profile-image"
+    api.request("GET", avatar, expect=404)
+    digests = set()
+    for _ in range(2):
+        source = photo(ctx.folder)
+        boundary = secrets.token_hex(16)
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{source.path.name}"\r\n'
+            "Content-Type: image/jpeg\r\n\r\n"
+        ).encode() + source.path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        result = api.call("POST", profile, body, headers=headers, expect=201)
+        check(result["userId"] == me["id"] and result["profileImagePath"], "profile update")
+        dest = source.path.with_suffix(".avatar")
+        _, headers, _ = api.request("GET", avatar, dest=dest)
+        check(headers.get_content_type().startswith("image/") and inspect(dest)["width"] > 0, "avatar decode")
+        digests.add(hashlib.sha256(dest.read_bytes()).digest())
+    check(len(digests) == 2, "stale avatar after replacement")
+    api.call("DELETE", profile, expect=204)
+    api.request("GET", avatar, expect=404)
+    check(not api.get("/users/me")["profileImagePath"], "profile removal")
+
+    def taken():
+        day = TAKEN[:10]
+        result = api.get("/users/me/calendar-heatmap", **{"type": "Taken", "from": day, "to": day})
+        check(result["series"] == [{"date": day, "count": result["totalCount"]}], "calendar count")
+        return result["totalCount"]
+
+    stats = "/assets/statistics"
+    before = api.get(stats)
+    count = taken()
+    fixture = photo(ctx.folder)
+    asset = upload(api, fixture)
+    path = "/assets/" + asset
+    metadata(ctx, asset, fixture)
+    after = api.get(stats)
+    check(after["images"] == before["images"] + 1 and after["total"] == before["total"] + 1, "image count")
+    check(taken() == count + 1, "capture date heatmap")
+
+    def unlock(pin):
+        api.call("POST", "/auth/session/unlock", {"pinCode": pin}, expect=204)
+        status = api.get("/auth/status")
+        check(status["isElevated"] and status["pinExpiresAt"], "session unlock")
+
+    pin = f"{secrets.randbelow(10**6):06d}"
+    next_pin = f"{(int(pin) + secrets.randbelow(999999) + 1) % 10**6:06d}"
+    api.call("POST", "/auth/pin-code", {"pinCode": pin}, expect=204)
+    unlock(pin)
+    api.call("PUT", "/assets", {"ids": [asset], "visibility": "locked"}, expect=204)
+    check(api.get(path)["visibility"] == "locked", "move to locked folder")
+    check(api.get(stats, visibility="locked")["images"] == 1 and api.get(stats) == before, "locked count")
+    api.call("POST", "/auth/session/lock", expect=204)
+    check(not api.get("/auth/status")["isElevated"], "session lock")
+    api.request("GET", stats, query={"visibility": "locked"}, expect=401)
+    for suffix in ("", "/original", "/thumbnail"):
+        api.request("GET", path + suffix, expect=DENIED)
+    check(asset not in search(api, id={"eq": asset}), "locked photo visible in normal search")
+    api.call("PUT", "/auth/pin-code", {"pinCode": pin, "newPinCode": next_pin}, expect=204)
+    unlock(next_pin)
+    verify_original(api, asset, fixture)
+    api.call("PUT", "/assets", {"ids": [asset], "visibility": "timeline"}, expect=204)
+    api.call("DELETE", "/auth/pin-code", {"pinCode": next_pin}, expect=204)
+    status = api.get("/auth/status")
+    check(not status["pinCode"] and not status["isElevated"], "PIN reset did not lock session")
+    check(api.get(path)["visibility"] == "timeline" and api.get(stats) == after, "restore from locked folder")
+
+
 def performance(ctx):
     api = ctx.api
     fixtures = [photo(ctx.folder) for _ in range(ctx.workers)]
@@ -490,5 +571,6 @@ GROUPS = {
     "events": events,
     "ml": ml,
     "ocr": ocr,
+    "account": account,
     "performance": performance,
 }
