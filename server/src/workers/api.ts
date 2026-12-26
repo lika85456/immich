@@ -22,9 +22,12 @@ async function bootstrap() {
   });
   app.get(AppRepository).setCloseFn(() => app.close());
 
-  void configureExpress(app, {
+  await configureExpress(app, {
     ssr: ApiService,
   });
+  if (process.env.IMMICH_MEDIA_BUCKET) {
+    process.send?.('immich-listening');
+  }
 }
 
 bootstrap().catch((error) => {

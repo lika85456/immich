@@ -29,7 +29,7 @@ jq -r '.layers[].digest | split(":")[1]' "$tmp/manifest" | while read -r hash; d
   fi
 done
 config=$(jq -r '.config.digest | split(":")[1]' "$tmp/manifest")
-jq '.config.Entrypoint=["/bin/tini","--","/bin/bash","/usr/local/bin/immich-ds"] | .config.Cmd=[]' \
+jq '.config.Entrypoint=["/bin/tini","-s","-g","--","/bin/bash","/usr/local/bin/immich-ds"] | .config.Cmd=[]' \
   "$base/blobs/sha256/$config" > "$tmp/config"
 
 add_layer() {

@@ -30,6 +30,7 @@ import 'src/schema/index.js'; // make sure all schema definitions are imported f
 import { DB } from 'src/schema/index.js';
 import type { ExtensionVersion, VectorExtension } from 'src/types.js';
 import { vectorIndexQuery } from 'src/utils/database.js';
+import { SqliteLocks } from 'src/utils/sqlite-lifecycle.js';
 
 export let cachedVectorExtension: VectorExtension | undefined;
 export async function getVectorExtension(runner: Kysely<DB>): Promise<VectorExtension> {
@@ -60,6 +61,7 @@ export const probes: Record<VectorIndex, number> = {
 @Injectable()
 export class DatabaseRepository {
   private readonly asyncLock = new AsyncLock();
+  private readonly sqliteLocks = process.env.IMMICH_MEDIA_BUCKET ? new SqliteLocks() : undefined;
 
   constructor(
     @InjectKysely() private db: Kysely<DB>,
@@ -70,7 +72,12 @@ export class DatabaseRepository {
   }
 
   async shutdown() {
+    this.sqliteLocks?.close();
     await this.db.destroy();
+  }
+
+  async optimizeSqlite() {
+    await sql`PRAGMA optimize`.execute(this.db);
   }
 
   getVectorExtension(): Promise<VectorExtension> {
@@ -153,6 +160,9 @@ export class DatabaseRepository {
   }
 
   async prewarm(index: VectorIndex): Promise<void> {
+    if (this.sqliteLocks) {
+      return;
+    }
     const vectorExtension = await getVectorExtension(this.db);
     if (vectorExtension !== DatabaseExtension.VectorChord) {
       return;
@@ -162,6 +172,9 @@ export class DatabaseRepository {
   }
 
   async reindexVectorsIfNeeded(names: VectorIndex[]): Promise<void> {
+    if (this.sqliteLocks) {
+      return;
+    }
     const { rows } = await sql<{
       indexdef: string;
       indexname: string;
@@ -252,6 +265,10 @@ export class DatabaseRepository {
   }
 
   async vacuum({ analyze = false, table }: { analyze?: boolean; table?: keyof DB } = {}): Promise<void> {
+    if (this.sqliteLocks) {
+      return this.optimizeSqlite();
+    }
+
     try {
       await sql`VACUUM ${sql.raw(analyze ? 'ANALYZE' : '')} ${sql.raw(table ?? '')}`.execute(this.db);
     } catch (error) {
@@ -261,6 +278,9 @@ export class DatabaseRepository {
   }
 
   reindex(table: keyof DB, { concurrently = false } = {}): Promise<unknown> {
+    if (this.sqliteLocks) {
+      return sql`REINDEX ${sql.table(table)}`.execute(this.db);
+    }
     return sql`REINDEX TABLE ${sql.raw(concurrently ? 'CONCURRENTLY' : '')} ${sql.raw(table)}`.execute(this.db);
   }
 
@@ -298,6 +318,11 @@ export class DatabaseRepository {
   }
 
   async getDimensionSize(table: string, column = 'embedding'): Promise<number> {
+    if (this.sqliteLocks) {
+      const { rows } = await sql<{ dimension: number }>`SELECT CAST(value AS INTEGER) AS dimension
+        FROM system_metadata WHERE key = 'ds-clip-dimension'`.execute(this.db);
+      return rows[0]?.dimension ?? 512;
+    }
     const { rows } = await sql<{ dimsize: number }>`
       SELECT atttypmod as dimsize
       FROM pg_attribute f
@@ -333,6 +358,15 @@ export class DatabaseRepository {
       throw new Error(`Invalid CLIP dimension size: ${dimSize}`);
     }
 
+    if (this.sqliteLocks) {
+      await this.db.transaction().execute(async (trx) => {
+        await trx.deleteFrom('smart_search').execute();
+        await sql`INSERT INTO system_metadata (key, value) VALUES ('ds-clip-dimension', ${String(dimSize)})
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value`.execute(trx);
+      });
+      return;
+    }
+
     // this is done in two transactions to handle concurrent writes
     await this.db.transaction().execute(async (trx) => {
       await sql`delete from ${sql.table('smart_search')}`.execute(trx);
@@ -360,6 +394,10 @@ export class DatabaseRepository {
   }
 
   async deleteAllSearchEmbeddings(): Promise<void> {
+    if (this.sqliteLocks) {
+      await this.db.deleteFrom('smart_search').execute();
+      return;
+    }
     await sql`truncate ${sql.table('smart_search')}`.execute(this.db);
   }
 
@@ -384,6 +422,10 @@ export class DatabaseRepository {
   }
 
   async runMigrations(): Promise<number> {
+    if (this.sqliteLocks) {
+      await this.optimizeSqlite();
+      return 0;
+    }
     this.logger.log('Running migrations');
 
     const migrator = this.createMigrator();
@@ -459,6 +501,11 @@ export class DatabaseRepository {
   }
 
   async withLock<R>(lock: DatabaseLock, callback: () => Promise<R>): Promise<R> {
+    if (this.sqliteLocks) {
+      const locks = this.sqliteLocks;
+      return this.asyncLock.acquire(DatabaseLock[lock], () => locks.run(lock, callback));
+    }
+
     let res;
     await this.asyncLock.acquire(DatabaseLock[lock], async () => {
       await this.db.connection().execute(async (connection) => {
@@ -474,7 +521,14 @@ export class DatabaseRepository {
     return res as R;
   }
 
+  releaseSqliteLock(lock: DatabaseLock) {
+    this.sqliteLocks?.release(lock);
+  }
+
   tryLock(lock: DatabaseLock): Promise<boolean> {
+    if (this.sqliteLocks) {
+      return Promise.resolve(this.sqliteLocks.tryAcquire(lock));
+    }
     return this.db.connection().execute(async (connection) => this.acquireTryLock(lock, connection));
   }
 

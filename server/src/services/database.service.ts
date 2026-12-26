@@ -55,6 +55,11 @@ const messages = {
 export class DatabaseService extends BaseService {
   @OnEvent({ name: 'AppBootstrap', priority: BootstrapEventPriority.DatabaseService })
   async onBootstrap() {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await this.databaseRepository.optimizeSqlite();
+      return;
+    }
+
     const version = await this.databaseRepository.getPostgresVersion();
     const current = coerce(version);
     const postgresRange = this.databaseRepository.getPostgresVersionRange();

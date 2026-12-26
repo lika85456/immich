@@ -26,7 +26,18 @@ class Workers {
     if (isMaintenanceMode) {
       this.startWorker(ImmichWorker.Maintenance);
     } else {
-      await this.waitForFreeLock();
+      if (
+        process.env.IMMICH_MEDIA_BUCKET &&
+        workers.includes(ImmichWorker.Api) &&
+        workers.includes(ImmichWorker.Microservices)
+      ) {
+        this.startWorker(ImmichWorker.Api, () => this.startWorker(ImmichWorker.Microservices));
+        return;
+      }
+
+      if (!process.env.IMMICH_MEDIA_BUCKET) {
+        await this.waitForFreeLock();
+      }
 
       for (const worker of workers) {
         this.startWorker(worker);
@@ -87,7 +98,7 @@ class Workers {
   Start an individual worker
   @param name Worker
   */
-  private startWorker(name: ImmichWorker) {
+  private startWorker(name: ImmichWorker, ready?: () => void) {
     console.log(`Starting ${name} worker`);
 
     const basePath = dirname(import.meta.filename);
@@ -100,6 +111,13 @@ class Workers {
       const worker = fork(workerFile, [], {
         execArgv: process.execArgv.map((arg) => (arg.startsWith('--inspect') ? '--inspect=0.0.0.0:9231' : arg)),
       });
+      if (ready) {
+        worker.on('message', (message) => {
+          if (message === 'immich-listening' && !this.restarting && !this.workers[ImmichWorker.Microservices]) {
+            ready();
+          }
+        });
+      }
 
       kill = (signal) => void worker.kill(signal);
       // eslint-disable-next-line unicorn/prefer-hoisting-branch-code
@@ -124,10 +142,17 @@ class Workers {
   onExit(name: ImmichWorker, exitCode: number | null) {
     // restart immich server
     if (exitCode === ExitCode.AppRestart || this.restarting) {
+      const stopSiblings = process.env.IMMICH_MEDIA_BUCKET && !this.restarting;
       this.restarting = true;
 
       console.info(`${name} worker shutdown for restart`);
       delete this.workers[name];
+
+      if (stopSiblings) {
+        for (const worker of Object.values(this.workers)) {
+          void worker.kill('SIGTERM');
+        }
+      }
 
       // once all workers shut down, bootstrap again
       if (Object.keys(this.workers).length === 0) {
