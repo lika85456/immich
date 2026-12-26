@@ -3,6 +3,7 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import { Redis } from 'ioredis';
 import { Server as SocketIO } from 'socket.io';
 import { ExitCode } from 'src/enum.js';
+import { restartWorkers } from 'src/middleware/local-socket.js';
 import { ConfigRepository } from 'src/repositories/config.repository.js';
 import { AppRestartEvent } from 'src/repositories/event.repository.js';
 
@@ -24,6 +25,10 @@ export class AppRepository {
   }
 
   async sendOneShotAppRestart(state: AppRestartEvent): Promise<void> {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return restartWorkers(state);
+    }
+
     const server = new SocketIO();
     const { redis } = new ConfigRepository().getEnv();
     const pubClient = new Redis({ ...redis, lazyConnect: true });
