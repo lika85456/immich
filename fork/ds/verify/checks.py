@@ -494,6 +494,52 @@ def account(ctx):
     check(api.get(path)["visibility"] == "timeline" and api.get(stats) == after, "restore from locked folder")
 
 
+def sync(ctx):
+    api = ctx.api
+    types = [
+        "AuthUsersV2", "UsersV1", "PartnersV1", "AssetsV2", "StacksV1", "PartnerAssetsV2",
+        "PartnerStacksV1", "AlbumAssetsV2", "AlbumsV2", "AlbumUsersV1", "AlbumToAssetsV1",
+        "AssetExifsV1", "AlbumAssetExifsV1", "AssetOcrV1", "PartnerAssetExifsV1", "MemoriesV2",
+        "MemoryToAssetsV2", "PeopleV1", "AssetFacesV3", "UserMetadataV1", "AssetMetadataV1", "AssetEditsV1",
+    ]
+
+    def stream(reset=False):
+        body = {"types": types, "reset": reset}
+        _, headers, raw = api.request("POST", "/sync/stream", body)
+        check(headers.get_content_type() == "application/jsonlines+json", "unexpected sync content type")
+        rows = [json.loads(line) for line in raw.splitlines()]
+        check(rows and rows[-1]["type"] == "SyncCompleteV1", "incomplete sync")
+        return rows
+
+    def acknowledge(rows):
+        acks = [r["ack"] for r in rows]
+        api.call("POST", "/sync/ack", {"acks": acks}, expect=204)
+        check(acks[-1] in {r["ack"] for r in api.get("/sync/ack")}, "missing sync checkpoint")
+
+    fixture = photo(ctx.folder)
+    asset = upload(api, fixture)
+    metadata(ctx, asset, fixture)
+    second = photo(ctx.folder)
+    other = upload(api, second)
+    metadata(ctx, other, second)
+    album = api.call("POST", "/albums", {"albumName": ctx.run, "assetIds": [asset]}, expect=201)
+    initial = stream(reset=True)
+    photos = {r["data"]["id"]: r["data"] for r in initial if r["type"] == "AssetV2"}
+    check(asset in photos and other in photos and photos[asset]["checksum"] == fixture.checksum, "initial sync data")
+    check(any(r["type"] == "AlbumV2" and r["data"]["id"] == album["id"] for r in initial), "album sync")
+    acknowledge(initial)
+    api.call("PUT", "/assets/" + asset, {"isFavorite": True})
+    delta = stream()
+    updates = [r["data"] for r in delta if r["type"] == "AssetV2" and r["data"]["id"] == asset]
+    check(len(updates) == 1 and updates[0]["isFavorite"], "favorite update did not sync")
+    acknowledge(delta)
+    check(not any(r["type"] == "AssetV2" and r["ack"] in {d["ack"] for d in delta} for r in stream()), "sync replay")
+    api.call("DELETE", "/sync/ack", {"types": ["AssetV2"]}, expect=204)
+    check(not any(r["type"] == "AssetV2" for r in api.get("/sync/ack")), "checkpoint reset")
+    check(any(r["type"] == "AssetV2" and r["data"]["id"] == asset for r in stream()), "asset backfill")
+    return {"types": len(types), "initial_rows": len(initial), "delta_rows": len(delta)}
+
+
 def performance(ctx):
     api = ctx.api
     fixtures = [photo(ctx.folder) for _ in range(ctx.workers)]
@@ -572,5 +618,6 @@ GROUPS = {
     "ml": ml,
     "ocr": ocr,
     "account": account,
+    "sync": sync,
     "performance": performance,
 }
