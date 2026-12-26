@@ -10,8 +10,8 @@ test('arrow keys move between the assets of a duplicate group', async ({ page, d
   await app.duplicates.viewButton.first().click();
   await expect(app.viewer.root).toBeVisible();
   const viewedAssetId = () => new URL(page.url()).pathname.split('/').at(-1);
+  await expect.poll(() => [first.id, second.id].includes(viewedAssetId() ?? '')).toBe(true);
   const initial = viewedAssetId();
-  expect([first.id, second.id]).toContain(initial);
 
   await page.keyboard.press('ArrowRight');
   await expect.poll(viewedAssetId).not.toBe(initial);

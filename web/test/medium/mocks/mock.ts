@@ -29,6 +29,12 @@ export class Mock {
       if (passed) {
         await settleExpectations(this.api, this.logger);
       }
+      if (page && page.url().startsWith('http')) {
+        await page.evaluate(() => {
+          localStorage.clear();
+          sessionStorage.clear();
+        });
+      }
       await page?.goto('about:blank');
       page?.off('download', onDownload);
       this.logger.teardown();
