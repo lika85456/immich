@@ -196,6 +196,29 @@ describe(ChunkedUploadService.name, () => {
   });
 
   describe('finish', () => {
+    it('should validate the XMP sidecar and pass both staged files through the normal upload path', async () => {
+      const buffer = Buffer.from('<xmpmeta/>');
+      const sidecar = { size: buffer.length, checksum: createHash('sha1').update(buffer).digest('hex') };
+      const send = (offset: number, body: Buffer) =>
+        sut.putChunk(auth, id, { offset, length: sidecar.size, sidecar: true, body: Readable.from([body]) });
+      await uploadAll();
+      await send(0, buffer.subarray(0, 4));
+      const dto = { ...finishDto(), sidecar };
+      await expectStatus(sut.finish(auth, id, dto), HttpStatus.CONFLICT, { size: 4, sidecar: true });
+      await send(4, buffer.subarray(4));
+      await expectStatus(
+        sut.finish(auth, id, { ...dto, sidecar: { ...sidecar, checksum: id } }),
+        HttpStatus.BAD_REQUEST,
+      );
+      expect(assetMedia.uploadAsset).not.toHaveBeenCalled();
+      await send(0, buffer);
+      await expect(sut.finish(auth, id, dto)).resolves.toMatchObject({ id: assetId });
+      const { 2: file, 3: xmp } = vi.mocked(assetMedia.uploadAsset).mock.calls[0];
+      await expect(readFile(file.originalPath)).resolves.toEqual(data);
+      expect(xmp?.originalPath).toMatch(/\.xmp$/);
+      await expect(readFile(xmp!.originalPath)).resolves.toEqual(buffer);
+    });
+
     it('should discard corrupt parts and allow a fresh upload with the same id', async () => {
       await uploadAll();
       await expectStatus(sut.finish(auth, id, { ...finishDto(), checksum: '0'.repeat(40) }), HttpStatus.BAD_REQUEST);

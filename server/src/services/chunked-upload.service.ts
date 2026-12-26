@@ -30,7 +30,7 @@ const STALE_PART_MS = 48 * 60 * 60 * 1000;
 const FINISH_WAIT_MS = 20 * 1000;
 const FINISH_RESULT_TTL_MS = 60 * 60 * 1000;
 
-export type Chunk = { offset: number; length: number; body: Readable };
+export type Chunk = { offset: number; length: number; body: Readable; sidecar?: boolean };
 
 export type ChunkedUploadFinishResponse = AssetMediaResponseDto | { status: 'processing' };
 
@@ -62,11 +62,12 @@ export class ChunkedUploadService {
     this.logger.setContext(ChunkedUploadService.name);
   }
 
-  async putChunk(auth: AuthDto, id: string, { offset, length, body }: Chunk): Promise<ChunkedUploadSizeDto> {
+  async putChunk(auth: AuthDto, id: string, { offset, length, body, sidecar }: Chunk): Promise<ChunkedUploadSizeDto> {
     requireUploadAccess(auth);
     this.requireQuota(auth, length);
-    const path = this.getPartPath(auth, id);
-    return this.withLock(path, async () => {
+    const assetPath = this.getPartPath(auth, id);
+    const path = sidecar ? this.sidecarPath(assetPath) : assetPath;
+    return this.withLock(assetPath, async () => {
       if (offset === 0) {
         this.removeStaleParts(path).catch((error) => this.logger.warn(`Failed to remove stale parts: ${error}`));
       }
@@ -82,7 +83,7 @@ export class ChunkedUploadService {
         throw new HttpException('Insufficient upload space', HttpStatus.INSUFFICIENT_STORAGE);
       }
 
-      this.finishes.delete(path);
+      this.finishes.delete(assetPath);
       const part = createWriteStream(path, { flags: 'a' });
       try {
         await pipeline(body, limitBytes(Math.min(MAX_CHUNK_LENGTH, length - offset)), part);
@@ -122,37 +123,21 @@ export class ChunkedUploadService {
     let consumed = false;
     try {
       return await this.withLock(path, async () => {
-        const size = await this.getPartSize(path);
-        if (size === undefined) {
-          throw new NotFoundException('Chunked upload not found');
+        const file = await this.prepareFile(auth, path, dto, false);
+        const sidecar = dto.sidecar ? await this.prepareFile(auth, this.sidecarPath(path), dto, true) : undefined;
+        if (sidecar) {
+          await rename(this.sidecarPath(path), sidecar.originalPath);
         }
-        if (size !== dto.size) {
-          throw new ConflictException({ size });
+        try {
+          await rename(path, file.originalPath);
+        } catch (error) {
+          if (sidecar) {
+            await rename(sidecar.originalPath, this.sidecarPath(path));
+          }
+          throw error;
         }
-
-        const checksum = await this.cryptoRepository.hashFile(path);
-        if (dto.checksum && dto.checksum !== checksum.toString('hex')) {
-          await unlink(path);
-          throw new BadRequestException('Upload checksum mismatch');
-        }
-
-        const file: UploadFile = {
-          uuid: randomUUID(),
-          checksum,
-          originalPath: path,
-          originalName: dto.originalFileName,
-          size,
-        };
-        const request: UploadRequest = { auth, fieldName: UploadFieldName.ASSET_DATA, body: dto.fields, file };
-        this.assetMediaService.canUploadFile(request);
-        const originalPath = join(
-          this.assetMediaService.getUploadFolder(request),
-          this.assetMediaService.getUploadFilename(request),
-        );
-
-        await rename(path, originalPath);
         consumed = true;
-        return this.assetMediaService.uploadAsset(auth, dto.fields, { ...file, originalPath });
+        return this.assetMediaService.uploadAsset(auth, dto.fields, file, sidecar);
       });
     } finally {
       // a failure that left the part in place is retryable, so only a consumed part caches its result
@@ -167,6 +152,47 @@ export class ChunkedUploadService {
         this.finishes.delete(path);
       }
     }
+  }
+
+  private async prepareFile(auth: AuthDto, path: string, dto: ChunkedUploadFinishDto, sidecar: boolean) {
+    const expected = sidecar ? dto.sidecar! : dto;
+    const size = await this.getPartSize(path);
+    if (size === undefined) {
+      throw new NotFoundException('Chunked upload not found');
+    }
+    if (size !== expected.size) {
+      throw new ConflictException({ size, ...(sidecar && { sidecar: true }) });
+    }
+
+    const checksum = await this.cryptoRepository.hashFile(path);
+    if (expected.checksum && expected.checksum !== checksum.toString('hex')) {
+      await unlink(path);
+      throw new BadRequestException('Upload checksum mismatch');
+    }
+
+    const file: UploadFile = {
+      uuid: randomUUID(),
+      checksum,
+      originalPath: path,
+      originalName: sidecar ? `${dto.originalFileName}.xmp` : dto.originalFileName,
+      size,
+    };
+    const request: UploadRequest = {
+      auth,
+      fieldName: sidecar ? UploadFieldName.SIDECAR_DATA : UploadFieldName.ASSET_DATA,
+      body: sidecar ? {} : dto.fields,
+      file,
+    };
+    this.assetMediaService.canUploadFile(request);
+    file.originalPath = join(
+      this.assetMediaService.getUploadFolder(request),
+      this.assetMediaService.getUploadFilename(request),
+    );
+    return file;
+  }
+
+  private sidecarPath(path: string) {
+    return `${path}.xmp.part`;
   }
 
   private async withLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
@@ -212,12 +238,13 @@ export class ChunkedUploadService {
     const names = await readdir(folder).catch(() => []);
     for (const name of names) {
       const path = join(folder, name);
-      if (!name.endsWith('.part') || path === currentPath || this.locks.has(path)) {
+      const assetPath = path.replace(/\.xmp\.part$/, '');
+      if (!name.endsWith('.part') || path === currentPath || this.locks.has(assetPath)) {
         continue;
       }
 
       const { mtimeMs } = await stat(path);
-      if (mtimeMs >= cutoff || this.locks.has(path)) {
+      if (mtimeMs >= cutoff || this.locks.has(assetPath)) {
         continue;
       }
 

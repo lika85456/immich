@@ -34,6 +34,21 @@ export class ChunkedUploadController {
     @Headers() headers: ChunkedUploadHeaderDto,
     @Req() req: Request,
   ): Promise<ChunkedUploadSizeDto> {
+    return this.append(auth, id, headers, req, false);
+  }
+
+  @Put(':id/sidecar')
+  @Authenticated({ permission: Permission.AssetUpload })
+  putSidecarChunk(
+    @Auth() auth: AuthDto,
+    @Param() { id }: ChunkedUploadParamDto,
+    @Headers() headers: ChunkedUploadHeaderDto,
+    @Req() req: Request,
+  ): Promise<ChunkedUploadSizeDto> {
+    return this.append(auth, id, headers, req, true);
+  }
+
+  private append(auth: AuthDto, id: string, headers: ChunkedUploadHeaderDto, req: Request, sidecar: boolean) {
     try {
       headers = ChunkedUploadHeaderDto.create(headers);
     } catch (error) {
@@ -49,6 +64,7 @@ export class ChunkedUploadController {
       offset: headers['upload-offset'],
       length: headers['upload-length'],
       body: req,
+      sidecar,
     });
   }
 

@@ -29,13 +29,17 @@ const ChunkedUploadHeaderSchema = z
 
 export class ChunkedUploadHeaderDto extends createZodDto(ChunkedUploadHeaderSchema) {}
 
-const ChunkedUploadFinishSchema = z.object({
-  originalFileName: z.string().min(1),
+const ChunkedFileSchema = z.object({
   size: z.number().int().positive().max(MAX_UPLOAD_LENGTH),
   checksum: z
     .string()
     .regex(/^[\da-f]{40}$/)
     .optional(),
+});
+
+const ChunkedUploadFinishSchema = ChunkedFileSchema.extend({
+  originalFileName: z.string().min(1),
+  sidecar: ChunkedFileSchema.optional(),
   fields: AssetMediaCreateDto.schema,
 });
 
