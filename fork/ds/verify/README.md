@@ -44,6 +44,8 @@ Omit `--groups` to run everything. Each group creates its own fixtures. JSON lin
 | ocr | Rendered word recognition, confidence and OCR search |
 | performance | Concurrent uploads, duplicate races and mixed asset, metadata search, timeline and thumbnail reads |
 
+Before removing accounts the verifier waits for active and waiting jobs to drain and checks for increases in failed job counts. Run on a dedicated installation since these counts cover all users.
+
 Throughput is measured from the client. Chunk throughput includes the deliberate resume and finish. Percentiles use nearest rank. Mixed read latency includes connection startup where applicable. The default sample is four workers and 40 reads. Set an explicit `--p95-ms` threshold for a release gate. Use a longer workload for capacity planning.
 
 ML and OCR groups fail if disabled. The generated images test retrieval and OCR, without evaluating semantic rank or face identification. Video checks expect the default transcoding policy to convert MJPEG. These API checks cannot establish whether the Worker is stateless, inspect S3 deletion directly, prove Redis is absent, or validate recovery across a forced restart.

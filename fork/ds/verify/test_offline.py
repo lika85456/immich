@@ -200,6 +200,7 @@ class Offline(unittest.TestCase):
             cleanup_run=None,
             credentials=None,
             groups=["image", "video"],
+            timeout=3,
             workdir=self.folder,
         )
         secret = secrets.token_hex()

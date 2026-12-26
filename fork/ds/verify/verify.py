@@ -89,6 +89,7 @@ def execute(ctx):
         check(ctx.admin.get("/users/me")["isAdmin"], "administrator credentials required")
         if ctx.cleanup_run:
             return 0 if cleanup(ctx) else 1
+        baseline = {q["name"]: q["statistics"]["failed"] for q in ctx.admin.get("/queues")}
         try:
             ctx.api = provision(ctx, "owner")
             if set(ctx.groups) & {"chunks", "sharing"}:
@@ -115,6 +116,20 @@ def execute(ctx):
                     for client in (ctx.api, getattr(ctx, "peer", None), ctx.public):
                         if client:
                             client.close()
+            try:
+                def idle():
+                    queues = ctx.admin.get("/queues")
+                    if any(q["statistics"]["active"] or q["statistics"]["waiting"] for q in queues):
+                        return False
+                    return queues
+
+                queues = eventually("background jobs", idle, ctx.timeout)
+                increased = [q["name"] for q in queues if q["statistics"]["failed"] > baseline.get(q["name"], 0)]
+                check(not increased, "new failed jobs in " + ", ".join(increased))
+                report(background="complete", queues=len(queues))
+            except Exception as error:
+                failed.append("background")
+                report(background="fail", error=reason(error))
         finally:
             ctx.admin.close()
             cleanup_ok = cleanup(ctx)
@@ -122,7 +137,7 @@ def execute(ctx):
         ctx.admin.call("POST", "/auth/logout")
         ctx.admin.close()
         ctx.public.close()
-    report(run=ctx.run, passed=len(ctx.groups) - len(failed), failed=failed, cleanup_ok=cleanup_ok)
+    report(run=ctx.run, passed=len(ctx.groups) - len(set(ctx.groups) & set(failed)), failed=failed, cleanup_ok=cleanup_ok)
     return int(bool(failed) or not cleanup_ok)
 
 
