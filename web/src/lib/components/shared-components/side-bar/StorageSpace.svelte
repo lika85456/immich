@@ -10,12 +10,11 @@
   const query = createQuery(getStorageQuery);
   const serverInfo = $derived(query.data);
 
-  let hasQuota = $derived(authManager.user.quotaSizeInBytes !== null);
-  let availableBytes = $derived(
-    (hasQuota && authManager.authenticated ? authManager.user.quotaSizeInBytes : serverInfo?.diskSizeRaw) || 0,
-  );
-  let usedBytes = $derived(
-    (hasQuota && authManager.authenticated ? authManager.user.quotaUsageInBytes : serverInfo?.diskUseRaw) || 0,
+  const quota = $derived(authManager.user.quotaSizeInBytes);
+  const isS3 = $derived(serverInfo?.storageBackend === 's3');
+  const availableBytes = $derived(quota ?? (isS3 ? undefined : serverInfo?.diskSizeRaw));
+  const usedBytes = $derived(
+    (quota !== null || isS3 ? authManager.user.quotaUsageInBytes : serverInfo?.diskUseRaw) ?? 0,
   );
 
   const thresholds = [
@@ -26,14 +25,24 @@
 
 <div
   class="min-w-52 bg-light-100 p-4 text-sm"
-  title={$t('storage_usage', {
-    values: {
-      used: getByteUnitString(usedBytes, $locale, 3),
-      available: getByteUnitString(availableBytes, $locale, 3),
-    },
-  })}
+  title={availableBytes === undefined
+    ? undefined
+    : $t('storage_usage', {
+        values: {
+          used: getByteUnitString(usedBytes, $locale, 3),
+          available: getByteUnitString(availableBytes, $locale, 3),
+        },
+      })}
 >
-  {#if serverInfo}
+  {#if !serverInfo}
+    <p class="mb-4 font-medium text-immich-dark-gray dark:text-white">{$t('storage')}</p>
+    <LoadingSpinner />
+  {:else if availableBytes === undefined}
+    <div class="flex items-center justify-between gap-2 leading-6">
+      <span>{$t('storage')}</span>
+      <span>{getByteUnitString(usedBytes, $locale)} · S3</span>
+    </div>
+  {:else}
     <Meter
       size="tiny"
       class="bg-light-200"
@@ -45,11 +54,8 @@
           available: getByteUnitString(availableBytes, $locale),
         },
       })}
-      value={usedBytes / availableBytes}
+      value={availableBytes ? usedBytes / availableBytes : 0}
       {thresholds}
     />
-  {:else}
-    <p class="mb-4 font-medium text-immich-dark-gray dark:text-white">{$t('storage')}</p>
-    <LoadingSpinner />
   {/if}
 </div>

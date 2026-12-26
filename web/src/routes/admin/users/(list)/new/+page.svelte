@@ -32,7 +32,9 @@
   let isCreatingUser = $state(false);
 
   let quotaSizeInBytes = $derived(quotaSize === null ? null : convertToBytes(Number(quotaSize), ByteUnit.GiB));
-  let quotaSizeWarning = $derived(quotaSizeInBytes && serverInfo && quotaSizeInBytes > serverInfo.diskSizeRaw);
+  let quotaSizeWarning = $derived(
+    quotaSizeInBytes && serverInfo && serverInfo.storageBackend !== 's3' && quotaSizeInBytes > serverInfo.diskSizeRaw,
+  );
 
   const passwordMismatch = $derived(password !== passwordConfirm && passwordConfirm.length > 0);
   const passwordMismatchMessage = $derived(passwordMismatch ? $t('password_does_not_match') : '');

@@ -32,7 +32,11 @@
   const quotaSizeBytes = $derived(typeof quotaSize === 'number' ? convertToBytes(quotaSize, ByteUnit.GiB) : null);
 
   let quotaSizeWarning = $derived(
-    previousQuota !== quotaSizeBytes && !!quotaSizeBytes && serverInfo && quotaSizeBytes > serverInfo.diskSizeRaw,
+    previousQuota !== quotaSizeBytes &&
+      !!quotaSizeBytes &&
+      serverInfo &&
+      serverInfo.storageBackend !== 's3' &&
+      quotaSizeBytes > serverInfo.diskSizeRaw,
   );
 
   const onClose = () => void goto(Route.viewUser(user));
