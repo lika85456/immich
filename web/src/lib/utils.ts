@@ -56,7 +56,10 @@ export const initLanguage = async () => {
 interface UploadRequestOptions {
   url: string;
   method?: 'POST' | 'PUT';
-  data: FormData;
+  data: FormData | Blob | string;
+  headers?: Record<string, string>;
+  acceptStatuses?: number[];
+  timeout?: number;
   onUploadProgress?: (event: ProgressEvent<XMLHttpRequestEventTarget>) => void;
 }
 
@@ -64,7 +67,7 @@ export class AbortError extends Error {
   override name = 'AbortError';
 }
 
-class ApiError extends Error {
+export class ApiError extends Error {
   override name = 'ApiError';
 
   constructor(
@@ -83,7 +86,7 @@ export const sleep = (ms: number) => {
 let unsubscribeId = 0;
 const uploads: Record<number, () => void> = {};
 
-const trackUpload = (unsubscribe: () => void) => {
+export const trackUpload = (unsubscribe: () => void) => {
   const id = unsubscribeId++;
   uploads[id] = unsubscribe;
   return () => {
@@ -103,14 +106,12 @@ export const uploadRequest = async <T>(options: UploadRequestOptions): Promise<{
     const xhr = new XMLHttpRequest();
     const unsubscribe = trackUpload(() => xhr.abort());
 
-    xhr.addEventListener('error', (error) => {
-      unsubscribe();
-      reject(error);
-    });
-
+    xhr.addEventListener('loadend', unsubscribe);
+    xhr.addEventListener('abort', () => reject(new AbortError()));
+    xhr.addEventListener('error', reject);
+    xhr.addEventListener('timeout', reject);
     xhr.addEventListener('load', () => {
-      unsubscribe();
-      if (xhr.readyState === 4 && xhr.status >= 200 && xhr.status < 300) {
+      if ((xhr.status >= 200 && xhr.status < 300) || options.acceptStatuses?.includes(xhr.status)) {
         resolve({ data: xhr.response as T, status: xhr.status });
       } else {
         reject(new ApiError(xhr.statusText, xhr.status, xhr.response));
@@ -122,6 +123,10 @@ export const uploadRequest = async <T>(options: UploadRequestOptions): Promise<{
     }
 
     xhr.open(options.method || 'POST', url);
+    xhr.timeout = options.timeout ?? 0;
+    for (const [key, value] of Object.entries(options.headers ?? {})) {
+      xhr.setRequestHeader(key, value);
+    }
     xhr.responseType = 'json';
     xhr.send(data);
   });

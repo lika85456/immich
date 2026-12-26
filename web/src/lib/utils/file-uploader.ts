@@ -5,6 +5,7 @@ import { executeMutation } from '#lib/queries/client.ts';
 import { uploadAssetsStore } from '#lib/stores/upload.ts';
 import { UploadState } from '#lib/types.ts';
 import { uploadRequest } from '#lib/utils.ts';
+import { chunkedUpload, chunkedUploadThreshold } from '#lib/utils/chunked-upload.ts';
 import { ExecutorQueue } from '#lib/utils/executor-queue.ts';
 import { asQueryString } from '#lib/utils/shared-links.ts';
 import {
@@ -157,31 +158,37 @@ async function fileUploader({
   const fileCreatedAt = new Date(assetFile.lastModified).toISOString();
   const $t = get(t);
   const wasInitiallyLoggedIn = !!authManager.authenticated;
+  const queryParams = asQueryString(authManager.params);
+  const sharedLink = authManager.isSharedLink;
 
   uploadAssetsStore.markStarted(deviceAssetId);
 
   try {
-    const formData = new FormData();
-    for (const [key, value] of Object.entries({
+    const fields = {
       fileCreatedAt,
-      fileModifiedAt: new Date(assetFile.lastModified).toISOString(),
+      fileModifiedAt: fileCreatedAt,
       isFavorite: 'false',
-      assetData: new File([assetFile], assetFile.name),
-    })) {
-      formData.append(key, value);
-    }
+      ...(isLockedAssets && { visibility: AssetVisibility.Locked }),
+    };
 
-    if (isLockedAssets) {
-      formData.append('visibility', AssetVisibility.Locked);
-    }
-
+    const chunked = assetFile.size > chunkedUploadThreshold;
+    let checksum: string | undefined;
     let responseData: { id: string; status: AssetMediaStatus; isTrashed?: boolean } | undefined;
-    if (!authManager.isSharedLink) {
+    if (!sharedLink || chunked) {
       uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_hashing') });
       await tick();
       try {
-        const checksum = await hashFile(assetFile);
+        checksum = await hashFile(assetFile);
+      } catch (error) {
+        if (chunked) {
+          throw error;
+        }
+        console.error(`Error calculating sha1 file=${assetFile.name})`, error);
+      }
+    }
 
+    if (checksum && !sharedLink) {
+      try {
         const {
           results: [checkUploadResult],
         } = await checkBulkUpload({ assetBulkUploadCheckDto: { assets: [{ id: assetFile.name, checksum }] } });
@@ -193,25 +200,36 @@ async function fileUploader({
           };
         }
       } catch (error) {
-        console.error(`Error calculating sha1 file=${assetFile.name})`, error);
+        console.error(`Error checking duplicates for ${assetFile.name}`, error);
       }
     }
 
     if (!responseData) {
-      const queryParams = asQueryString(authManager.params);
-
-      uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_uploading') });
-      const response = await uploadRequest<AssetMediaResponseDto>({
-        url: getBaseUrl() + '/assets' + (queryParams ? `?${queryParams}` : ''),
-        data: formData,
-        onUploadProgress: (event) => uploadAssetsStore.updateProgress(deviceAssetId, event.loaded, event.total),
-      });
-
-      if (![200, 201].includes(response.status)) {
-        throw new Error($t('errors.unable_to_upload_file'));
+      if (wasInitiallyLoggedIn && !authManager.authenticated) {
+        return;
       }
-
-      responseData = response.data;
+      uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_uploading') });
+      const query = queryParams ? `?${queryParams}` : '';
+      const progress = (loaded: number, total: number) =>
+        uploadAssetsStore.updateProgress(deviceAssetId, loaded, total);
+      if (chunked && checksum) {
+        responseData = await chunkedUpload({ file: assetFile, checksum, fields, query, progress });
+      } else {
+        const data = new FormData();
+        for (const [key, value] of Object.entries(fields)) {
+          data.append(key, value);
+        }
+        data.append('assetData', assetFile);
+        const response = await uploadRequest<AssetMediaResponseDto>({
+          url: `${getBaseUrl()}/assets${query}`,
+          data,
+          onUploadProgress: (event) => progress(event.loaded, event.total),
+        });
+        if (![200, 201].includes(response.status)) {
+          throw new Error($t('errors.unable_to_upload_file'));
+        }
+        responseData = response.data;
+      }
     }
 
     if (responseData.status === AssetMediaStatus.Duplicate) {
@@ -220,7 +238,7 @@ async function fileUploader({
       uploadAssetsStore.track('success');
     }
 
-    if (albumId && !authManager.isSharedLink) {
+    if (albumId && !sharedLink) {
       uploadAssetsStore.updateItem(deviceAssetId, { message: $t('asset_adding_to_album') });
       await executeMutation(() => addAssetsToAlbumsMutation({ notify: false }), {
         albumIds: [albumId],
