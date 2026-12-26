@@ -86,3 +86,5 @@ Use the [live verifier](verify/README.md) on a dedicated instance. Run `node --t
 - The storage API reports the local staging volume in its disk fields. S3 exposes no capacity figure through this binding. The fork web UI shows account usage and honors configured user quotas.
 - SQLite computes exact vector distances over filtered candidates. Search latency can grow with the library. Text similarity and geodata ranking can differ from PostgreSQL.
 - Managed uploads are bucket objects. Arbitrary external filesystem libraries still need their own mounted paths. No existing library is imported by deployment.
+
+See the [verified release results](verify/RESULTS.md) for measured timings, regression checks and remaining coverage gaps.
