@@ -59,10 +59,12 @@ const SHARED_LINK_ROUTES = new Set([
   'GET timeline/bucket',
   'GET timeline/buckets',
   'POST assets',
+  'POST chunked-upload/:id/finish',
   'POST download/archive',
   'POST download/info',
   'POST search/metadata',
   'POST shared-links/login',
+  'PUT chunked-upload/:id',
 ]);
 
 const isAdminPermission = (permission: AuthenticatedOptions['permission']) =>

@@ -27,7 +27,7 @@ export class ChunkedUploadController {
   constructor(private service: ChunkedUploadService) {}
 
   @Put(':id')
-  @Authenticated({ permission: Permission.AssetUpload })
+  @Authenticated({ permission: Permission.AssetUpload, sharedLink: true })
   putChunk(
     @Auth() auth: AuthDto,
     @Param() { id }: ChunkedUploadParamDto,
@@ -53,7 +53,7 @@ export class ChunkedUploadController {
   }
 
   @Post(':id/finish')
-  @Authenticated({ permission: Permission.AssetUpload })
+  @Authenticated({ permission: Permission.AssetUpload, sharedLink: true })
   async finish(
     @Auth() auth: AuthDto,
     @Param() { id }: ChunkedUploadParamDto,

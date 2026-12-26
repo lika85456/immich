@@ -9,6 +9,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
+import { readdir, rename, stat, statfs, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -16,13 +17,14 @@ import { StorageCore } from 'src/cores/storage.core.js';
 import { AssetMediaResponseDto } from 'src/dtos/asset-media-response.dto.js';
 import { UploadFieldName } from 'src/dtos/asset-media.dto.js';
 import { AuthDto } from 'src/dtos/auth.dto.js';
-import { ChunkedUploadFinishDto, ChunkedUploadSizeDto } from 'src/dtos/chunked-upload.dto.js';
+import { ChunkedUploadFinishDto, ChunkedUploadSizeDto, MAX_CHUNK_LENGTH } from 'src/dtos/chunked-upload.dto.js';
 import { StorageFolder } from 'src/enum.js';
 import { CryptoRepository } from 'src/repositories/crypto.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
 import { AssetMediaService } from 'src/services/asset-media.service.js';
 import type { UploadFile, UploadRequest } from 'src/types.js';
+import { requireUploadAccess } from 'src/utils/access.js';
 
 const STALE_PART_MS = 48 * 60 * 60 * 1000;
 const FINISH_WAIT_MS = 20 * 1000;
@@ -38,13 +40,13 @@ const limitBytes = (max: number) =>
     for await (const chunk of source) {
       total += chunk.length;
       if (total > max) {
-        throw new BadRequestException('Chunk ends after Upload-Length');
+        throw new BadRequestException('Chunk exceeds the request or upload size limit');
       }
       yield chunk;
     }
   };
 
-// The size of `<upload>/<userId>/chunked/<id>.part` is the only upload state.
+// The size of each .part file is the only upload state.
 // Both maps are keyed by that path, so ids never collide across users.
 @Injectable()
 export class ChunkedUploadService {
@@ -61,10 +63,8 @@ export class ChunkedUploadService {
   }
 
   async putChunk(auth: AuthDto, id: string, { offset, length, body }: Chunk): Promise<ChunkedUploadSizeDto> {
-    if (offset === 0) {
-      this.requireQuota(auth, length);
-    }
-
+    requireUploadAccess(auth);
+    this.requireQuota(auth, length);
     const path = this.getPartPath(auth, id);
     return this.withLock(path, async () => {
       if (offset === 0) {
@@ -77,9 +77,15 @@ export class ChunkedUploadService {
       }
 
       this.storageRepository.mkdirSync(dirname(path));
+      const { bavail, bsize } = await statfs(dirname(path));
+      if (bavail * bsize < length - offset + 1024 ** 3) {
+        throw new HttpException('Insufficient upload space', HttpStatus.INSUFFICIENT_STORAGE);
+      }
+
+      this.finishes.delete(path);
       const part = createWriteStream(path, { flags: 'a' });
       try {
-        await pipeline(body, limitBytes(length - offset), part);
+        await pipeline(body, limitBytes(Math.min(MAX_CHUNK_LENGTH, length - offset)), part);
       } finally {
         // the next request reads the part size, so pending writes must land before the lock is released
         if (!part.closed) {
@@ -92,6 +98,7 @@ export class ChunkedUploadService {
   }
 
   async finish(auth: AuthDto, id: string, dto: ChunkedUploadFinishDto): Promise<ChunkedUploadFinishResponse> {
+    requireUploadAccess(auth);
     const path = this.getPartPath(auth, id);
     let finish = this.finishes.get(path);
     if (!finish) {
@@ -123,9 +130,15 @@ export class ChunkedUploadService {
           throw new ConflictException({ size });
         }
 
+        const checksum = await this.cryptoRepository.hashFile(path);
+        if (dto.checksum && dto.checksum !== checksum.toString('hex')) {
+          await unlink(path);
+          throw new BadRequestException('Upload checksum mismatch');
+        }
+
         const file: UploadFile = {
           uuid: randomUUID(),
-          checksum: await this.cryptoRepository.hashFile(path),
+          checksum,
           originalPath: path,
           originalName: dto.originalFileName,
           size,
@@ -137,14 +150,19 @@ export class ChunkedUploadService {
           this.assetMediaService.getUploadFilename(request),
         );
 
-        await this.storageRepository.rename(path, originalPath);
+        await rename(path, originalPath);
         consumed = true;
         return this.assetMediaService.uploadAsset(auth, dto.fields, { ...file, originalPath });
       });
     } finally {
       // a failure that left the part in place is retryable, so only a consumed part caches its result
       if (consumed) {
-        setTimeout(() => this.finishes.delete(path), FINISH_RESULT_TTL_MS).unref();
+        const finish = this.finishes.get(path);
+        setTimeout(() => {
+          if (this.finishes.get(path) === finish) {
+            this.finishes.delete(path);
+          }
+        }, FINISH_RESULT_TTL_MS).unref();
       } else {
         this.finishes.delete(path);
       }
@@ -172,12 +190,13 @@ export class ChunkedUploadService {
   }
 
   private getPartPath(auth: AuthDto, id: string) {
-    return join(StorageCore.getFolderLocation(StorageFolder.Upload, auth.user.id), 'chunked', `${id}.part`);
+    const name = auth.sharedLink ? `${auth.sharedLink.id}-${id}` : id;
+    return join(StorageCore.getFolderLocation(StorageFolder.Upload, auth.user.id), 'chunked', `${name}.part`);
   }
 
   private async getPartSize(path: string): Promise<number | undefined> {
     try {
-      const { size } = await this.storageRepository.stat(path);
+      const { size } = await stat(path);
       return size;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -190,20 +209,20 @@ export class ChunkedUploadService {
   private async removeStaleParts(currentPath: string) {
     const folder = dirname(currentPath);
     const cutoff = Date.now() - STALE_PART_MS;
-    const names = await this.storageRepository.readdir(folder).catch(() => []);
+    const names = await readdir(folder).catch(() => []);
     for (const name of names) {
       const path = join(folder, name);
       if (!name.endsWith('.part') || path === currentPath || this.locks.has(path)) {
         continue;
       }
 
-      const { mtimeMs } = await this.storageRepository.stat(path);
-      if (mtimeMs >= cutoff) {
+      const { mtimeMs } = await stat(path);
+      if (mtimeMs >= cutoff || this.locks.has(path)) {
         continue;
       }
 
       this.logger.log(`Removing stale chunked upload ${path}`);
-      await this.storageRepository.unlink(path);
+      await unlink(path);
     }
   }
 }

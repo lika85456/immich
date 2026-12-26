@@ -8,7 +8,7 @@ import { StorageCore } from 'src/cores/storage.core.js';
 import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
 import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto.js';
 import { AuthDto } from 'src/dtos/auth.dto.js';
-import { ChunkedUploadFinishDto } from 'src/dtos/chunked-upload.dto.js';
+import { ChunkedUploadFinishDto, ChunkedUploadHeaderDto, MAX_CHUNK_LENGTH } from 'src/dtos/chunked-upload.dto.js';
 import { StorageFolder } from 'src/enum.js';
 import { CryptoRepository } from 'src/repositories/crypto.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
@@ -71,6 +71,60 @@ describe(ChunkedUploadService.name, () => {
   });
 
   describe('putChunk', () => {
+    it('should reject oversized and invalid ranges before opening a file', () => {
+      const headers = { 'upload-offset': '0', 'upload-length': String(MAX_CHUNK_LENGTH * 2) };
+      expect(() =>
+        ChunkedUploadHeaderDto.create({ ...headers, 'content-length': String(MAX_CHUNK_LENGTH + 1) }),
+      ).toThrow();
+      expect(() => ChunkedUploadHeaderDto.create({ ...headers, 'upload-length': '0' })).toThrow();
+      expect(() => ChunkedUploadHeaderDto.create({ ...headers, 'upload-offset': '-1' })).toThrow();
+      expect(() =>
+        ChunkedUploadHeaderDto.create({
+          ...headers,
+          'upload-offset': '1',
+          'upload-length': '1',
+          'content-length': '1',
+        }),
+      ).toThrow();
+    });
+
+    it('should enforce the chunk size limit for streamed transfers without Content-Length', async () => {
+      const block = Buffer.alloc(1024 * 1024);
+      const stream = Readable.from(Array.from({ length: 17 }, () => block));
+      await expectStatus(put(0, stream, MAX_CHUNK_LENGTH + block.length), HttpStatus.BAD_REQUEST);
+      await expect(partSize()).resolves.toBeLessThanOrEqual(MAX_CHUNK_LENGTH);
+    });
+
+    it('should check quota on resumed requests', async () => {
+      auth = AuthFactory.create({ quotaSizeInBytes: 2000, quotaUsageInBytes: 0 });
+      await put(0, data.subarray(0, 1000), 2000);
+      await expectStatus(put(1000, data.subarray(1000)), HttpStatus.BAD_REQUEST);
+      await expect(partSize()).resolves.toBe(1000);
+    });
+
+    it('should reject read-only links before accepting chunks or returning cached results', async () => {
+      auth = AuthFactory.from().sharedLink({ allowUpload: true }).build();
+      await uploadAll();
+      await sut.finish(auth, id, finishDto());
+      auth.sharedLink!.allowUpload = false;
+      await expectStatus(put(0, data), HttpStatus.UNAUTHORIZED);
+      await expectStatus(sut.finish(auth, id, finishDto()), HttpStatus.UNAUTHORIZED);
+    });
+
+    it('should keep the owner and each upload link isolated', async () => {
+      const owner = auth;
+      await uploadAll();
+      auth = AuthFactory.from(owner.user).sharedLink({ allowUpload: true }).build();
+      await expectStatus(sut.finish(auth, id, finishDto()), HttpStatus.NOT_FOUND);
+      await put(0, data.subarray(0, 1000));
+      const link = auth;
+      auth = AuthFactory.from(owner.user).sharedLink({ allowUpload: true }).build();
+      await expect(put(0, data)).resolves.toEqual({ size: data.length });
+      await expect(sut.finish(auth, id, finishDto())).resolves.toMatchObject({ id: assetId });
+      await expectStatus(sut.finish(link, id, finishDto()), HttpStatus.CONFLICT, { size: 1000 });
+      await expect(sut.finish(owner, id, finishDto())).resolves.toMatchObject({ id: assetId });
+    });
+
     it('should report size 0 for an empty first request', async () => {
       await expect(put(0, Buffer.alloc(0))).resolves.toEqual({ size: 0 });
     });
@@ -142,6 +196,25 @@ describe(ChunkedUploadService.name, () => {
   });
 
   describe('finish', () => {
+    it('should discard corrupt parts and allow a fresh upload with the same id', async () => {
+      await uploadAll();
+      await expectStatus(sut.finish(auth, id, { ...finishDto(), checksum: '0'.repeat(40) }), HttpStatus.BAD_REQUEST);
+      await expect(stat(partPath())).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(assetMedia.uploadAsset).not.toHaveBeenCalled();
+      await uploadAll();
+      const checksum = createHash('sha1').update(data).digest('hex');
+      await expect(sut.finish(auth, id, { ...finishDto(), checksum })).resolves.toMatchObject({ id: assetId });
+    });
+
+    it('should invalidate a cached error when a new upload begins', async () => {
+      vi.mocked(assetMedia.uploadAsset).mockRejectedValueOnce(new Error('database is down'));
+      await uploadAll();
+      await expect(sut.finish(auth, id, finishDto())).rejects.toThrow('database is down');
+      await uploadAll();
+      await expect(sut.finish(auth, id, finishDto())).resolves.toMatchObject({ id: assetId });
+      expect(assetMedia.uploadAsset).toHaveBeenCalledTimes(2);
+    });
+
     it('should move the part to the upload folder and create the asset', async () => {
       await uploadAll();
 

@@ -3,6 +3,7 @@ import z from 'zod';
 import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto.js';
 
 export const MAX_UPLOAD_LENGTH = 64 * 1024 ** 3;
+export const MAX_CHUNK_LENGTH = 16 * 1024 ** 2;
 
 const ByteCountSchema = z
   .string()
@@ -18,9 +19,9 @@ export class ChunkedUploadParamDto extends createZodDto(ChunkedUploadParamSchema
 const ChunkedUploadHeaderSchema = z
   .object({
     'upload-offset': ByteCountSchema,
-    'upload-length': ByteCountSchema.pipe(z.number().max(MAX_UPLOAD_LENGTH)),
+    'upload-length': ByteCountSchema.pipe(z.number().positive().max(MAX_UPLOAD_LENGTH)),
     // optional because a proxy may re-send the body with chunked transfer encoding
-    'content-length': ByteCountSchema.optional(),
+    'content-length': ByteCountSchema.pipe(z.number().max(MAX_CHUNK_LENGTH)).optional(),
   })
   .refine((headers) => headers['upload-offset'] + (headers['content-length'] ?? 0) <= headers['upload-length'], {
     error: 'Chunk ends after Upload-Length',
@@ -30,7 +31,11 @@ export class ChunkedUploadHeaderDto extends createZodDto(ChunkedUploadHeaderSche
 
 const ChunkedUploadFinishSchema = z.object({
   originalFileName: z.string().min(1),
-  size: z.number().int().positive(),
+  size: z.number().int().positive().max(MAX_UPLOAD_LENGTH),
+  checksum: z
+    .string()
+    .regex(/^[\da-f]{40}$/)
+    .optional(),
   fields: AssetMediaCreateDto.schema,
 });
 
