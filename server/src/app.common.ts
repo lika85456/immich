@@ -2,8 +2,11 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { json, urlencoded } from 'body-parser';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
+import type { NextFunction, Request, Response } from 'express';
 import helmetMiddleware from 'helmet';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import type { Server } from 'node:http';
 import sirv from 'sirv';
 import { IMMICH_SERVER_START, excludePaths, serverVersion } from 'src/constants.js';
 import { MaintenanceWorkerService } from 'src/maintenance/maintenance-worker.service.js';
@@ -43,6 +46,19 @@ export async function configureExpress(
   const logger = await app.resolve(LoggingRepository);
   logger.setContext('Bootstrap');
   app.useLogger(logger);
+
+  const ready = Promise.withResolvers<void>();
+  const bound = process.env.IMMICH_MEDIA_BUCKET ? (app.getHttpServer() as Server) : undefined;
+  if (bound) {
+    app.use(async (_req: Request, res: Response, next: NextFunction) => {
+      await ready.promise;
+      if (!res.destroyed) {
+        next();
+      }
+    });
+    bound.listen(port, host ?? '0.0.0.0');
+    await once(bound, 'listening');
+  }
 
   app.set('trust proxy', ['loopback', ...network.trustedProxies]);
   app.set('etag', 'strong');
@@ -86,7 +102,11 @@ export async function configureExpress(
   app.use(app.get(ssr).ssr(excludePaths));
   app.use(compression());
 
-  const server = await (host ? app.listen(port, host) : app.listen(port));
+  if (bound) {
+    await app.init();
+    ready.resolve();
+  }
+  const server = bound ?? (await (host ? app.listen(port, host) : app.listen(port)));
   server.requestTimeout = 24 * 60 * 60 * 1000;
 
   // make sure every socket always has an error handler
@@ -96,5 +116,6 @@ export async function configureExpress(
     });
   });
 
-  logger.log(`${IMMICH_SERVER_START} on ${await app.getUrl()} [v${serverVersion}] [${environment}] `);
+  const url = bound ? `http://${host ?? '0.0.0.0'}:${port}` : await app.getUrl();
+  logger.log(`${IMMICH_SERVER_START} on ${url} [v${serverVersion}] [${environment}] `);
 }

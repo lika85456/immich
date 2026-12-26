@@ -1,6 +1,6 @@
 #!/bin/bash
 set -Eeuo pipefail
-exec 1>&2
+: "${IMMICH_MEDIA_BUCKET:?ImmichMedia binding is required}"
 
 [[ -d /state && -d /data ]]
 export IMMICH_MEDIA_LOCATION=/data IMMICH_PORT="${PORT:-8080}"
