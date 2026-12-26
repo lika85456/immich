@@ -19,12 +19,16 @@ describe(MediaBucket.name, () => {
   let bucket: MediaBucket;
   let source: string;
   let reads: number;
+  let attempts: number;
+  let failures: Array<number | 'disconnect'>;
   const objects = new Map<string, { bytes: Buffer; mtime: string; etag: string }>();
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'immich-bucket-'));
     source = join(root, 'upload', 'user', '01', '02', 'asset.jpg');
     reads = 0;
+    attempts = 0;
+    failures = [];
     objects.clear();
     server = createServer((req, res) => {
       const handle = async () => {
@@ -50,6 +54,15 @@ describe(MediaBucket.name, () => {
         }
         const key = decodeURIComponent(url.pathname.slice('/photos/'.length));
         const object = objects.get(key);
+        attempts++;
+        const failure = failures.shift();
+        if (failure) {
+          await buffer(req);
+          if (failure === 'disconnect') {
+            return res.destroy();
+          }
+          return res.writeHead(failure).end('temporary failure');
+        }
         if (req.method === 'PUT') {
           if (key.endsWith('/fail')) {
             return res.writeHead(503).end();
@@ -265,11 +278,52 @@ describe(MediaBucket.name, () => {
     await expect(bucket.stat(source)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('replays a disk-backed upload after a 503 and a dropped connection', async () => {
+    const staged = join(root, 'staged');
+    const bytes = Buffer.alloc(1024 * 1024, 17);
+    const modified = new Date('2024-01-02T03:04:05.678Z');
+    await writeFile(staged, bytes);
+    failures.push(503, 'disconnect');
+    await bucket.publish(source, staged, modified);
+    expect(attempts).toBe(3);
+    expect(objects.get(bucket.key(source))!.bytes.equals(bytes)).toBe(true);
+    expect(objects.get(bucket.key(source))!.mtime).toBe(modified.toISOString());
+    await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retries transient reads and deletes, but fails fast for permanent responses', async () => {
+    await bucket.put(source, Buffer.from('asset'));
+    failures.push(502);
+    expect(await bucket.exists(source)).toBe(true);
+    failures.push('disconnect');
+    const response = await bucket.get(source);
+    expect(await response.text()).toBe('asset');
+    failures.push(403);
+    await expect(bucket.get(source)).rejects.toThrow('403');
+    failures.push(429);
+    await bucket.delete(source);
+    expect(attempts).toBe(8);
+    expect(objects.has(bucket.key(source))).toBe(false);
+  });
+
+  it('does not replay conditional writes, copies or one-shot streams', async () => {
+    failures.push(503, 'disconnect', 503, 503);
+    await expect(bucket.put(source, Buffer.of(1), new Date(), { ifNoneMatch: '*' })).rejects.toThrow('503');
+    await expect(bucket.put(source, Buffer.of(2), new Date(), { ifMatch: '"old"' })).rejects.toThrow();
+    await expect(bucket.copy(source, join(root, 'library', 'copy.jpg'))).rejects.toThrow('503');
+    await expect(
+      bucket.get(source, { method: 'PUT', body: new Blob(['one-shot']).stream(), duplex: 'half' } as RequestInit),
+    ).rejects.toThrow('503');
+    expect(attempts).toBe(4);
+    expect(objects.size).toBe(0);
+  });
+
   it('retains the input on a failed upload and cleans failed derivative work', async () => {
     const staged = join(root, 'staged');
     const path = join(root, 'thumbs/fail');
     await writeFile(staged, 'input');
     await expect(bucket.publish(path, staged)).rejects.toMatchObject({ code: 'EIO' });
+    expect(attempts).toBe(3);
     expect(await readFile(staged, 'utf8')).toBe('input');
     await expect(bucket.write(path, (temp) => writeFile(temp, 'output'))).rejects.toMatchObject({ code: 'EIO' });
     expect(await readdir(join(root, '.immich-s3-cache'))).toEqual([]);

@@ -5,6 +5,7 @@ import { copyFile, mkdir, rm, utimes } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 type WriteCondition = { ifMatch: string } | { ifNoneMatch: '*' };
 
@@ -26,6 +27,41 @@ const encodeKey = (key: string) =>
 
 const timestamp = (headers: Headers) =>
   new Date(headers.get('x-amz-meta-mtime') ?? headers.get('last-modified') ?? Date.now());
+
+const transientStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const transientCodes = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+const canReplay = ({ method = 'GET', body, headers }: RequestInit) => {
+  const noBody = body === undefined || body === null;
+  if (method === 'GET' || method === 'HEAD') {
+    return noBody;
+  }
+  const fields = new Headers(headers);
+  if (fields.keys().some((field) => field.startsWith('if-') || field.startsWith('x-amz-copy-source'))) {
+    return false;
+  }
+  return (method === 'DELETE' && noBody) || (method === 'PUT' && (body instanceof Blob || body instanceof Uint8Array));
+};
+
+const isTransportFailure = (error: unknown) => {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const { cause, code } = error as NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException };
+  return transientCodes.has(cause?.code ?? code ?? '');
+};
 
 export class MediaBucket {
   private bucket?: Promise<string>;
@@ -73,13 +109,36 @@ export class MediaBucket {
   }
 
   private async request(url: string, init: RequestInit = {}, accept: number[] = []) {
-    const response = await fetch(url, { redirect: 'error', ...init });
-    if (response.ok || accept.includes(response.status)) {
-      return response;
+    const retries = canReplay(init) ? 2 : 0;
+    for (let attempt = 0; ; attempt++) {
+      let response: Response;
+      try {
+        response = await fetch(url, { redirect: 'error', ...init });
+      } catch (error) {
+        if (attempt >= retries || init.signal?.aborted || !isTransportFailure(error)) {
+          throw error;
+        }
+        await this.backoff(attempt, init.signal);
+        continue;
+      }
+
+      if (response.ok || accept.includes(response.status)) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => null);
+      if (attempt >= retries || !transientStatuses.has(response.status)) {
+        const code = response.status === 404 ? 'ENOENT' : response.status === 412 ? 'EEXIST' : 'EIO';
+        throw Object.assign(new Error(`Media bucket ${init.method ?? 'GET'} returned ${response.status}`), { code });
+      }
+      await this.backoff(attempt, init.signal, response.headers.get('retry-after'));
     }
-    await response.body?.cancel();
-    const code = response.status === 404 ? 'ENOENT' : response.status === 412 ? 'EEXIST' : 'EIO';
-    throw Object.assign(new Error(`Media bucket ${init.method ?? 'GET'} returned ${response.status}`), { code });
+  }
+
+  private backoff(attempt: number, signal?: AbortSignal | null, retryAfter?: string | null) {
+    const jitter = 250 * 2 ** attempt * (1 + Math.random());
+    const wait =
+      retryAfter && !/^\d+$/.test(retryAfter) ? Date.parse(retryAfter) - Date.now() : Number(retryAfter) * 1000;
+    return sleep(Math.max(jitter, Math.min(3000, wait || 0)), undefined, { signal: signal ?? undefined });
   }
 
   private async name() {
