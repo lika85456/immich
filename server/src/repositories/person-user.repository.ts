@@ -89,7 +89,11 @@ export class PersonUserRepository {
       return [];
     }
 
-    const shared = sql<{ sharedWithId: string }>`(
+    const shared = process.env.IMMICH_MEDIA_BUCKET
+      ? sql<{
+          sharedWithId: string;
+        }>`(select value as "sharedWithId" from json_each(${JSON.stringify(sharedWithIds)}))`.as('shared')
+      : sql<{ sharedWithId: string }>`(
       select
         unnest(${sharedWithIds}::uuid[]) as "sharedWithId"
     )`.as('shared');
@@ -126,7 +130,12 @@ export class PersonUserRepository {
 
     const personGroupIds = dto.map(({ personId }) => personId);
     const sharedWithIds = dto.map(({ sharedWithId }) => sharedWithId);
-    const people = sql<{ personGroupId: string; sharedWithId: string }>`(
+    const people = process.env.IMMICH_MEDIA_BUCKET
+      ? sql<{ personGroupId: string; sharedWithId: string }>`(
+        select value ->> 'personId' as "personGroupId", value ->> 'sharedWithId' as "sharedWithId"
+        from json_each(${JSON.stringify(dto)})
+      )`.as('people')
+      : sql<{ personGroupId: string; sharedWithId: string }>`(
       select
         unnest(${personGroupIds}::uuid[]) as "personGroupId",
         unnest(${sharedWithIds}::uuid[]) as "sharedWithId"

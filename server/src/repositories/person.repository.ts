@@ -20,6 +20,7 @@ import { AssetFaceTable } from 'src/schema/tables/asset-face.table.js';
 import { FaceSearchTable } from 'src/schema/tables/face-search.table.js';
 import { PersonGroupTable } from 'src/schema/tables/person-group.table.js';
 import { PersonTable } from 'src/schema/tables/person.table.js';
+import { embeddingSize } from 'src/sqlite/search.js';
 import { anyUuid, dummy, inSharedAlbum, removeUndefinedKeys, withFilePath } from 'src/utils/database.js';
 import { isLeapDayObserved } from 'src/utils/date.js';
 import { paginationHelper, type PaginationOptions } from 'src/utils/pagination.js';
@@ -149,6 +150,11 @@ const withSharing = (userId: string) => (eb: ExpressionBuilder<DB, 'person'>) =>
 // computing the operand as an initplan sets the threshold first while the index can still be used
 const unaccentWithThreshold = (name: string) =>
   sql<string>`(select f_unaccent(${name}) where set_config('pg_trgm.word_similarity_threshold', '0.5', true) is not null)`;
+
+const matchesName = (name: string) =>
+  process.env.IMMICH_MEDIA_BUCKET
+    ? sql<SqlBool>`word_similarity(person.name, ${name}, 0) >= 0.5`
+    : sql<SqlBool>`f_unaccent("person"."name") %> ${unaccentWithThreshold(name)}`;
 
 const { fn, lit, selectFrom } = expressionBuilder<DB>();
 const minimumFaces = (userId: string) =>
@@ -441,9 +447,7 @@ export class PersonRepository {
           )
           .$if(options.isFavorite !== undefined, (qb) => qb.where('person.isFavorite', '=', options.isFavorite!))
           .$if(options.isHidden !== undefined, (qb) => qb.where('person.isHidden', '=', options.isHidden!))
-          .$if(options.name !== undefined, (qb) =>
-            qb.where(sql<SqlBool>`f_unaccent("person"."name") %> ${unaccentWithThreshold(options.name!)}`),
-          ),
+          .$if(options.name !== undefined, (qb) => qb.where(matchesName(options.name!))),
       )
       .with('page', (db) =>
         db
@@ -455,16 +459,16 @@ export class PersonRepository {
           .$if(!!options.closestPersonId || !!options.closestFaceAssetId, (qb) =>
             qb.orderBy((eb) => {
               const embedding = eb.selectFrom('face_search').select('face_search.embedding');
-              return eb(
-                embedding.whereRef('face_search.faceId', '=', 'people.faceAssetId'),
-                '<=>',
-                options.closestPersonId
-                  ? embedding
-                      .innerJoin('person as closest', 'closest.faceAssetId', 'face_search.faceId')
-                      .where('closest.ownerId', '=', userId)
-                      .where('closest.personGroupId', '=', options.closestPersonId)
-                  : embedding.where('face_search.faceId', '=', options.closestFaceAssetId!),
-              );
+              const candidate = embedding.whereRef('face_search.faceId', '=', 'people.faceAssetId');
+              const target = options.closestPersonId
+                ? embedding
+                    .innerJoin('person as closest', 'closest.faceAssetId', 'face_search.faceId')
+                    .where('closest.ownerId', '=', userId)
+                    .where('closest.personGroupId', '=', options.closestPersonId)
+                : embedding.where('face_search.faceId', '=', options.closestFaceAssetId!);
+              return process.env.IMMICH_MEDIA_BUCKET
+                ? sql<number>`coalesce(cosine_distance(${candidate}, ${target}), 3)`
+                : eb(candidate, '<=>', target);
             }),
           )
           .orderBy((eb) => eb('people.name', '=', sql.lit('')))
@@ -587,7 +591,7 @@ export class PersonRepository {
       .where('asset_face.id', '=', assetFaceId)
       .executeTakeFirst();
 
-    return Number(result.numChangedRows ?? 0);
+    return Number(result.numChangedRows ?? result.numUpdatedRows ?? 0);
   }
 
   @GenerateSql({ params: [{ ownerId: DummyValue.UUID, personGroupId: DummyValue.UUID }] })
@@ -637,8 +641,12 @@ export class PersonRepository {
       .selectAll('person')
       .select(withSharing(userId))
       .where('person.ownerId', '=', userId)
-      .where(sql<SqlBool>`f_unaccent("person"."name") %> ${unaccentWithThreshold(personName)}`)
-      .orderBy(sql`f_unaccent("person"."name") <->>> f_unaccent(${personName})`)
+      .where(matchesName(personName))
+      .orderBy(
+        process.env.IMMICH_MEDIA_BUCKET
+          ? sql`1 - word_similarity(person.name, ${personName}, 1)`
+          : sql`f_unaccent("person"."name") <->>> f_unaccent(${personName})`,
+      )
       .limit(100)
       .$if(!withHidden, (qb) => qb.where('person.isHidden', '=', false))
       .execute();
@@ -649,7 +657,8 @@ export class PersonRepository {
     return this.db
       .selectFrom('person')
       .select(['person.personGroupId', 'person.name'])
-      .distinctOn((eb) => eb.fn('lower', ['person.name']))
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.groupBy(sql`lower(person.name)`))
+      .$if(!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.distinctOn((eb) => eb.fn('lower', ['person.name'])))
       .where((eb) => eb.and([eb('person.ownerId', '=', userId), eb('person.name', '!=', '')]))
       .$if(!withHidden, (qb) => qb.where('person.isHidden', '=', false))
       .execute();
@@ -727,7 +736,7 @@ export class PersonRepository {
         .execute();
 
       // the rest is shared with someone else, so this user gets a group of their own for each
-      const mapping = await trx
+      const sharedGroups = trx
         .with('shared', (db) =>
           db
             .selectFrom('person')
@@ -745,19 +754,30 @@ export class PersonRepository {
         )
         .with(
           (cte) => cte('mapping').materialized(),
-          (db) => db.selectFrom('shared').select(['shared.oldId', sql<string>`uuid_generate_v4()`.as('newId')]),
-        )
-        .with('created', (db) =>
-          db
-            .insertInto('person_group')
-            .columns(['id', 'clusterGroupId'])
-            .expression((eb) =>
-              eb.selectFrom('mapping').select(['mapping.newId', sql.val(newClusterId).as('clusterGroupId')]),
-            ),
-        )
-        .selectFrom('mapping')
-        .select(['mapping.oldId', 'mapping.newId'])
-        .execute();
+          (db) =>
+            db
+              .selectFrom('shared')
+              .select([
+                'shared.oldId',
+                (process.env.IMMICH_MEDIA_BUCKET ? sql<string>`gen_random_uuid()` : sql<string>`uuid_generate_v4()`).as(
+                  'newId',
+                ),
+              ]),
+        );
+      const mapping = process.env.IMMICH_MEDIA_BUCKET
+        ? await sharedGroups.selectFrom('mapping').select(['mapping.oldId', 'mapping.newId']).execute()
+        : await sharedGroups
+            .with('created', (db) =>
+              db
+                .insertInto('person_group')
+                .columns(['id', 'clusterGroupId'])
+                .expression((eb) =>
+                  eb.selectFrom('mapping').select(['mapping.newId', sql.val(newClusterId).as('clusterGroupId')]),
+                ),
+            )
+            .selectFrom('mapping')
+            .select(['mapping.oldId', 'mapping.newId'])
+            .execute();
 
       if (mapping.length === 0) {
         return;
@@ -765,12 +785,24 @@ export class PersonRepository {
 
       const oldIds = mapping.map(({ oldId }) => oldId);
       const newIds = mapping.map(({ newId }) => newId);
-      const remapped = sql<{
-        oldId: string;
-        newId: string;
-      }>`(select unnest(${`{${oldIds}}`}::uuid[]) as "oldId", unnest(${`{${newIds}}`}::uuid[]) as "newId")`.as(
-        'mapping',
-      );
+      if (process.env.IMMICH_MEDIA_BUCKET) {
+        await sql`insert into person_group (id, "clusterGroupId") select value, ${newClusterId} from json_each(${JSON.stringify(newIds)})`.execute(
+          trx,
+        );
+      }
+      const remapped = process.env.IMMICH_MEDIA_BUCKET
+        ? sql<{
+            oldId: string;
+            newId: string;
+          }>`(select value ->> 'oldId' as oldId, value ->> 'newId' as newId from json_each(${JSON.stringify(mapping)}))`.as(
+            'mapping',
+          )
+        : sql<{
+            oldId: string;
+            newId: string;
+          }>`(select unnest(${`{${oldIds}}`}::uuid[]) as "oldId", unnest(${`{${newIds}}`}::uuid[]) as "newId")`.as(
+            'mapping',
+          );
 
       await trx
         .updateTable('person')
@@ -812,6 +844,33 @@ export class PersonRepository {
     faceIdsToRemove: string[],
     embeddingsToAdd?: Insertable<FaceSearchTable>[],
   ): Promise<void> {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await this.db.transaction().execute(async (trx) => {
+        for (let i = 0; i < facesToAdd.length; i += 1000) {
+          await trx
+            .insertInto('asset_face')
+            .values(facesToAdd.slice(i, i + 1000))
+            .execute();
+        }
+        if (faceIdsToRemove.length > 0) {
+          await trx.deleteFrom('asset_face').where('id', '=', anyUuid(faceIdsToRemove)).execute();
+        }
+        if (!embeddingsToAdd?.length) {
+          return;
+        }
+
+        if (embeddingsToAdd.some(({ embedding }) => embeddingSize(embedding) !== 512)) {
+          throw new Error('Invalid face embedding dimension');
+        }
+        for (let i = 0; i < embeddingsToAdd.length; i += 1000) {
+          await trx
+            .insertInto('face_search')
+            .values(embeddingsToAdd.slice(i, i + 1000))
+            .execute();
+        }
+      });
+      return;
+    }
     let query = this.db;
     if (facesToAdd.length > 0) {
       (query as any) = query.with('added', (db) => db.insertInto('asset_face').values(facesToAdd).returning('id'));

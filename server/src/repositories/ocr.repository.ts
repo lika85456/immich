@@ -29,6 +29,11 @@ export class OcrRepository {
 
   deleteAll() {
     return this.db.transaction().execute(async (trx: Kysely<DB>) => {
+      if (process.env.IMMICH_MEDIA_BUCKET) {
+        await trx.deleteFrom('asset_ocr').execute();
+        await trx.deleteFrom('ocr_search').execute();
+        return;
+      }
       await sql`truncate ${sql.table('asset_ocr')}`.execute(trx);
       await sql`truncate ${sql.table('ocr_search')}`.execute(trx);
     });
@@ -57,6 +62,26 @@ export class OcrRepository {
     ],
   })
   upsert(assetId: string, ocrDataList: Insertable<AssetOcrTable>[], searchText: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (trx) => {
+        await trx.deleteFrom('asset_ocr').where('assetId', '=', assetId).execute();
+        if (ocrDataList.length === 0) {
+          await trx.deleteFrom('ocr_search').where('assetId', '=', assetId).execute();
+          return;
+        }
+        for (let i = 0; i < ocrDataList.length; i += 1000) {
+          await trx
+            .insertInto('asset_ocr')
+            .values(ocrDataList.slice(i, i + 1000))
+            .execute();
+        }
+        await trx
+          .insertInto('ocr_search')
+          .values({ assetId, text: searchText })
+          .onConflict((oc) => oc.column('assetId').doUpdateSet({ text: searchText }))
+          .execute();
+      });
+    }
     let query = this.db.with('deleted_ocr', (db) => db.deleteFrom('asset_ocr').where('assetId', '=', assetId));
     if (ocrDataList.length > 0) {
       (query as any) = query

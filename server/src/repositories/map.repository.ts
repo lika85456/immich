@@ -156,19 +156,32 @@ export class MapRepository {
 
     const countryNames = await this.loadCountryNames();
 
-    const response = await this.db
-      .selectFrom('geodata_places')
-      .selectAll()
-      .where(
-        sql`earth_box(ll_to_earth_public(${point.latitude}, ${point.longitude}), ${reverseGeocodeMaxDistance})`,
-        '@>',
-        sql`ll_to_earth_public(latitude, longitude)`,
-      )
-      .orderBy(
-        sql`(earth_distance(ll_to_earth_public(${point.latitude}, ${point.longitude}), ll_to_earth_public(latitude, longitude)))`,
-      )
-      .limit(1)
-      .executeTakeFirst();
+    const radius = reverseGeocodeMaxDistance / 110_000;
+    const distance = sql<number>`geo_distance(latitude, longitude, ${point.latitude}, ${point.longitude})`;
+    const response = process.env.IMMICH_MEDIA_BUCKET
+      ? await this.db
+          .selectFrom('geodata_places')
+          .selectAll()
+          .where('latitude', '>=', point.latitude - radius)
+          .where('latitude', '<=', point.latitude + radius)
+          .where(distance, '<=', reverseGeocodeMaxDistance)
+          .orderBy(distance)
+          .orderBy('id')
+          .limit(1)
+          .executeTakeFirst()
+      : await this.db
+          .selectFrom('geodata_places')
+          .selectAll()
+          .where(
+            sql`earth_box(ll_to_earth_public(${point.latitude}, ${point.longitude}), ${reverseGeocodeMaxDistance})`,
+            '@>',
+            sql`ll_to_earth_public(latitude, longitude)`,
+          )
+          .orderBy(
+            sql`(earth_distance(ll_to_earth_public(${point.latitude}, ${point.longitude}), ll_to_earth_public(latitude, longitude)))`,
+          )
+          .limit(1)
+          .executeTakeFirst();
 
     if (response) {
       this.logger.verboseFn(() => `Raw: ${JSON.stringify(response, null, 2)}`);
@@ -184,12 +197,25 @@ export class MapRepository {
       `Empty response from database for city reverse geocoding lat: ${point.latitude}, lon: ${point.longitude}. Likely cause: no nearby large populated place (500+ within ${reverseGeocodeMaxDistance / 1000}km). Falling back to country boundaries.`,
     );
 
-    const ne_response = await this.db
-      .selectFrom('naturalearth_countries')
-      .selectAll()
-      .where('coordinates', '@>', sql<string>`point(${point.longitude}, ${point.latitude})`)
-      .limit(1)
-      .executeTakeFirst();
+    const ne_response = process.env.IMMICH_MEDIA_BUCKET
+      ? await this.db
+          .selectFrom('naturalearth_countries')
+          .selectAll()
+          .where(
+            'id',
+            'in',
+            sql<number>`(select id from country_bounds
+          where ${point.longitude} between west and east and ${point.latitude} between south and north)`,
+          )
+          .where(sql<number>`geo_contains(coordinates, ${point.longitude}, ${point.latitude})`, '=', 1)
+          .limit(1)
+          .executeTakeFirst()
+      : await this.db
+          .selectFrom('naturalearth_countries')
+          .selectAll()
+          .where('coordinates', '@>', sql<string>`point(${point.longitude}, ${point.latitude})`)
+          .limit(1)
+          .executeTakeFirst();
 
     if (!ne_response) {
       this.logger.log(
@@ -264,6 +290,47 @@ export class MapRepository {
     }
 
     const entities: Insertable<NaturalEarthCountriesTable>[] = [];
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const bounds: { id: number; west: number; south: number; east: number; north: number }[] = [];
+      for (const { geometry, properties } of geoJSONData.features) {
+        const polygons: number[][][][] =
+          geometry.type === 'MultiPolygon' ? geometry.coordinates : [geometry.coordinates];
+        for (const rings of polygons) {
+          const id = entities.length + 1;
+          let west = 180,
+            east = -180,
+            south = 90,
+            north = -90;
+          for (const [x, y] of rings[0]) {
+            west = Math.min(west, x);
+            east = Math.max(east, x);
+            south = Math.min(south, y);
+            north = Math.max(north, y);
+          }
+          bounds.push({ id, west, south, east, north });
+          entities.push({
+            id,
+            admin: properties.ADMIN,
+            admin_a3: properties.ADM0_A3,
+            type: properties.TYPE,
+            coordinates: JSON.stringify(rings),
+          });
+        }
+      }
+      await this.db.transaction().execute(async (trx) => {
+        await trx.deleteFrom('naturalearth_countries').execute();
+        await sql`delete from country_bounds`.execute(trx);
+        await sql`insert into country_bounds select value ->> 'id', value ->> 'west', value ->> 'south',
+          value ->> 'east', value ->> 'north' from json_each(${JSON.stringify(bounds)})`.execute(trx);
+        for (let i = 0; i < entities.length; i += 500) {
+          await trx
+            .insertInto('naturalearth_countries')
+            .values(entities.slice(i, i + 500))
+            .execute();
+        }
+      });
+      return;
+    }
     for (const feature of geoJSONData.features) {
       for (const entry of feature.geometry.coordinates) {
         const coordinates: number[][][] = feature.geometry.type === 'MultiPolygon' ? entry[0] : entry;
@@ -300,6 +367,15 @@ export class MapRepository {
       this.loadAdmin(resourcePaths.geodata.admin2),
     ]);
 
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await this.db.transaction().execute(async (trx) => {
+        await trx.deleteFrom('geodata_places').execute();
+        await this.loadCities500(admin1, admin2, trx);
+        await sql`insert into geodata_search(geodata_search) values ('rebuild')`.execute(trx);
+      });
+      return;
+    }
+
     await this.db.schema.dropTable('geodata_places_tmp').ifExists().execute();
     await this.db.transaction().execute(async (manager) => {
       await sql`CREATE TABLE geodata_places_tmp
@@ -319,7 +395,11 @@ export class MapRepository {
     await this.createGeodataIndices();
   }
 
-  private async loadCities500(admin1Map: Map<string, string>, admin2Map: Map<string, string>) {
+  private async loadCities500(
+    admin1Map: Map<string, string>,
+    admin2Map: Map<string, string>,
+    db: Kysely<MapDB> = this.db,
+  ) {
     const { resourcePaths } = this.configRepository.getEnv();
     const cities500 = resourcePaths.geodata.cities500;
     if (!existsSync(cities500)) {
@@ -329,7 +409,9 @@ export class MapRepository {
     this.logger.log(`Starting geodata import`);
     const startTime = performance.now();
 
-    const input = createReadStream(cities500, { highWaterMark: 512 * 1024 * 1024 });
+    const input = createReadStream(cities500, {
+      highWaterMark: process.env.IMMICH_MEDIA_BUCKET ? 1024 * 1024 : 512 * 1024 * 1024,
+    });
     let bufferGeodata = [];
     const lineReader = readLine.createInterface({ input });
     let count = 0;
@@ -355,6 +437,11 @@ export class MapRepository {
         admin2Name: admin2Map.get(`${lineSplit[8]}.${lineSplit[10]}.${lineSplit[11]}`) ?? null,
       };
       bufferGeodata.push(geoData);
+      if (process.env.IMMICH_MEDIA_BUCKET && bufferGeodata.length >= 1000) {
+        await db.insertInto('geodata_places').values(bufferGeodata).execute();
+        count += bufferGeodata.length;
+        bufferGeodata = [];
+      }
       // eslint-disable-next-line unicorn/prefer-continue
       if (bufferGeodata.length >= 5000) {
         const curLength = bufferGeodata.length;
@@ -381,7 +468,7 @@ export class MapRepository {
     }
 
     if (bufferGeodata.length > 0) {
-      await this.db.insertInto('geodata_places').values(bufferGeodata).execute();
+      await db.insertInto('geodata_places').values(bufferGeodata).execute();
       count += bufferGeodata.length;
     }
 
@@ -402,7 +489,9 @@ export class MapRepository {
       throw new Error(`Geodata file ${filePath} not found`);
     }
 
-    const input = createReadStream(filePath, { highWaterMark: 512 * 1024 * 1024 });
+    const input = createReadStream(filePath, {
+      highWaterMark: process.env.IMMICH_MEDIA_BUCKET ? 1024 * 1024 : 512 * 1024 * 1024,
+    });
     const lineReader = readLine.createInterface({ input });
 
     const adminMap = new Map<string, string>();

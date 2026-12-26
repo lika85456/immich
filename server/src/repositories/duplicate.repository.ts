@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { sql, type Kysely, type NotNull, type Selectable, type ShallowDehydrateObject } from 'kysely';
+import { type Kysely, type NotNull, type Selectable, type ShallowDehydrateObject } from 'kysely';
 import { jsonArrayFrom } from 'kysely/helpers/postgres';
 import { InjectKysely } from 'nestjs-kysely';
 import { columns } from 'src/database.js';
@@ -9,7 +9,7 @@ import { AssetType, VectorIndex } from 'src/enum.js';
 import { probes } from 'src/repositories/database.repository.js';
 import { DB } from 'src/schema/index.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
-import { anyUuid, asUuid, withDefaultVisibility } from 'src/utils/database.js';
+import { anyUuid, asUuid, embeddingDistance, runVectorSearch, withDefaultVisibility } from 'src/utils/database.js';
 
 // Maximum number of candidate duplicates to return from vector search
 const DUPLICATE_SEARCH_LIMIT = 64;
@@ -32,8 +32,41 @@ interface DuplicateMergeOptions {
 export class DuplicateRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
+  private async sqliteGroups(userId: string, duplicateId?: string) {
+    const rows = await this.db
+      .selectFrom('asset')
+      .$call(withDefaultVisibility)
+      .innerJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
+      .selectAll('asset')
+      .select((eb) => [
+        eb.fn.toJson('asset_exif').$castTo<ShallowDehydrateObject<Selectable<AssetExifTable>>>().as('exifInfo'),
+        jsonArrayFrom(
+          eb
+            .selectFrom('tag')
+            .select(columns.tag)
+            .innerJoin('tag_asset', 'tag.id', 'tag_asset.tagId')
+            .whereRef('tag_asset.assetId', '=', 'asset.id'),
+        ).as('tags'),
+      ])
+      .where('asset.ownerId', '=', userId)
+      .where('asset.duplicateId', 'is not', null)
+      .$narrowType<{ duplicateId: NotNull }>()
+      .$if(duplicateId !== undefined, (qb) => qb.where('asset.duplicateId', '=', duplicateId!))
+      .where('asset.deletedAt', 'is', null)
+      .where('asset.stackId', 'is', null)
+      .orderBy('asset.duplicateId')
+      .orderBy('asset.localDateTime')
+      .orderBy('asset.id')
+      .execute();
+    const groups = Map.groupBy(rows, (row) => row.duplicateId);
+    return [...groups].map(([duplicateId, assets]) => ({ duplicateId, assets }));
+  }
+
   @GenerateSql({ params: [DummyValue.UUID] })
   getAll(userId: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.sqliteGroups(userId).then((groups) => groups.filter(({ assets }) => assets.length > 1));
+    }
     return (
       this.db
         .with('duplicates', (qb) =>
@@ -107,12 +140,17 @@ export class DuplicateRepository {
       .updateTable('asset')
       .set({ duplicateId: null })
       .from('singletons')
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.where('asset.ownerId', '=', userId))
       .whereRef('asset.duplicateId', '=', 'singletons.duplicateId')
       .execute();
   }
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
   async get(userId: string, duplicateId: string): Promise<{ duplicateId: string; assets: MapAsset[] } | undefined> {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const [group] = await this.sqliteGroups(userId, duplicateId);
+      return group;
+    }
     const result = await this.db
       .selectFrom('asset')
       .$call(withDefaultVisibility)
@@ -192,8 +230,7 @@ export class DuplicateRepository {
     ],
   })
   search({ assetId, embedding, maxDistance, type, userIds }: DuplicateSearch) {
-    return this.db.transaction().execute(async (trx) => {
-      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Clip])}`.execute(trx);
+    return runVectorSearch(this.db, probes[VectorIndex.Clip], async (trx) => {
       return await trx
         .with('cte', (qb) =>
           qb
@@ -202,7 +239,7 @@ export class DuplicateRepository {
             .select([
               'asset.id as assetId',
               'asset.duplicateId',
-              sql<number>`smart_search.embedding <=> ${embedding}`.as('distance'),
+              embeddingDistance('smart_search', embedding).as('distance'),
             ])
             .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
             .where('asset.ownerId', '=', anyUuid(userIds))
@@ -210,12 +247,13 @@ export class DuplicateRepository {
             .where('asset.type', '=', type)
             .where('asset.id', '!=', asUuid(assetId))
             .where('asset.stackId', 'is', null)
-            .orderBy('distance')
+            .orderBy('distance', (ob) => (process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob))
             .limit(DUPLICATE_SEARCH_LIMIT),
         )
         .selectFrom('cte')
         .selectAll()
         .where('cte.distance', '<=', maxDistance as number)
+        .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.orderBy('distance'))
         .execute();
     });
   }

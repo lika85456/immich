@@ -211,6 +211,13 @@ export function withVideoPackets(eb: ExpressionBuilder<DB, 'asset' | 'asset_keyf
 }
 
 export function withSmartSearch<O>(qb: SelectQueryBuilder<DB, 'asset', O>) {
+  if (process.env.IMMICH_MEDIA_BUCKET) {
+    return qb.select((eb) =>
+      jsonObjectFrom(eb.selectFrom('smart_search').selectAll().whereRef('smart_search.assetId', '=', 'asset.id')).as(
+        'smartSearch',
+      ),
+    );
+  }
   return qb
     .leftJoin('smart_search', 'asset.id', 'smart_search.assetId')
     .select((eb) => jsonObjectFrom(eb.table('smart_search')).as('smartSearch'));
@@ -254,6 +261,29 @@ export type WithFacesAndPeopleOptions = {
 };
 
 export function withFacesAndPeople({ viewingUserId, withHidden, withDeletedFace }: WithFacesAndPeopleOptions) {
+  if (process.env.IMMICH_MEDIA_BUCKET) {
+    return (eb: ExpressionBuilder<DB, 'asset'>) =>
+      jsonArrayFrom(
+        eb
+          .selectFrom('asset_face')
+          .selectAll('asset_face')
+          .select((eb) =>
+            jsonObjectFrom(
+              eb
+                .selectFrom('person')
+                .selectAll('person')
+                .whereRef('person.personGroupId', '=', 'asset_face.personGroupId')
+                .$if(!viewingUserId, (qb) => qb.whereRef('person.ownerId', '=', 'asset.ownerId'))
+                .$if(!!viewingUserId, (qb) => qb.where('person.ownerId', '=', viewingUserId!)),
+            )
+              .$castTo<ShallowDehydrateObject<Person>>()
+              .as('person'),
+          )
+          .whereRef('asset_face.assetId', '=', 'asset.id')
+          .$if(!withDeletedFace, (qb) => qb.where('asset_face.deletedAt', 'is', null))
+          .$if(!withHidden, (qb) => qb.where('asset_face.isVisible', '=', true)),
+      ).as('faces');
+  }
   return (eb: ExpressionBuilder<DB, 'asset'>) =>
     jsonArrayFrom(
       eb
@@ -427,6 +457,30 @@ export function withEdits(eb: ExpressionBuilder<DB, 'asset'>): AliasedEditAction
   ).as('edits') as AliasedEditActions;
 }
 
+function matchesOcr(text: string) {
+  const tokens = tokenizeForSearch(text).join(' ');
+  return process.env.IMMICH_MEDIA_BUCKET
+    ? sql<SqlBool>`word_similarity(ocr_search.text, ${tokens}, 1) >= 0.5`
+    : sql<SqlBool>`f_unaccent(ocr_search.text) %>> f_unaccent(${tokens})`;
+}
+
+export function runVectorSearch<T>(db: Kysely<DB>, probes: number, query: (db: Kysely<DB>) => Promise<T>) {
+  if (process.env.IMMICH_MEDIA_BUCKET) {
+    return query(db);
+  }
+  return db.transaction().execute(async (trx) => {
+    await sql`set local vchordrq.probes = ${sql.lit(probes)}`.execute(trx);
+    return query(trx);
+  });
+}
+
+export function embeddingDistance(table: 'smart_search' | 'face_search', embedding: string) {
+  const column = sql.raw(table + '.embedding');
+  return process.env.IMMICH_MEDIA_BUCKET
+    ? sql<number>`cosine_distance(${column}, ${embedding})`
+    : sql<number>`${column} <=> ${embedding}`;
+}
+
 const joinDeduplicationPlugin = new DeduplicateJoinsPlugin();
 /** TODO: This should only be used for search-related queries, not as a general purpose query builder */
 
@@ -525,9 +579,7 @@ export function searchAssetBuilderLegacy(kysely: Kysely<DB>, options: AssetSearc
         .where(sql`f_unaccent(asset_exif.description)`, 'ilike', sql`'%' || f_unaccent(${options.description}) || '%'`),
     )
     .$if(!!options.ocr, (qb) =>
-      qb
-        .innerJoin('ocr_search', 'asset.id', 'ocr_search.assetId')
-        .where(() => sql`f_unaccent(ocr_search.text) %>> f_unaccent(${tokenizeForSearch(options.ocr!).join(' ')})`),
+      qb.innerJoin('ocr_search', 'asset.id', 'ocr_search.assetId').where(matchesOcr(options.ocr!)),
     )
     .$if(!!options.type, (qb) => qb.where('asset.type', '=', options.type!))
     .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
@@ -774,9 +826,7 @@ function branchPredicates(eb: AssetExpressionBuilder, branch: SearchFilterBranch
             eb
               .selectFrom('ocr_search')
               .whereRef('ocr_search.assetId', '=', 'asset.id')
-              .where(
-                sql<SqlBool>`f_unaccent(ocr_search.text) %>> f_unaccent(${tokenizeForSearch(branch.ocr.matches).join(' ')})`,
-              ),
+              .where(matchesOcr(branch.ocr.matches)),
           ),
         ]
       : []),

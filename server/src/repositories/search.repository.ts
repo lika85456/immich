@@ -10,8 +10,12 @@ import { AssetStatus, AssetType, AssetVisibility, VectorIndex } from 'src/enum.j
 import { probes } from 'src/repositories/database.repository.js';
 import { DB } from 'src/schema/index.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
+import type { GeodataPlacesTable } from 'src/schema/tables/geodata-places.table.js';
+import { embeddingSize } from 'src/sqlite/search.js';
 import {
   anyUuid,
+  embeddingDistance,
+  runVectorSearch,
   searchAssetBuilder,
   searchAssetBuilderLegacy,
   searchMetadataV3Examples,
@@ -322,12 +326,13 @@ export class SearchRepository {
       throw new Error(`Invalid value for 'size': ${pagination.size}`);
     }
 
-    return this.db.transaction().execute(async (trx) => {
-      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Clip])}`.execute(trx);
+    return runVectorSearch(this.db, probes[VectorIndex.Clip], async (trx) => {
       const items = await searchAssetBuilderLegacy(trx, options)
         .select(columns.searchAsset)
         .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
-        .orderBy(sql`smart_search.embedding <=> ${options.embedding}`)
+        .orderBy(embeddingDistance('smart_search', options.embedding), (ob) =>
+          process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob,
+        )
         .orderBy('asset.id', 'asc')
         .limit(pagination.size + 1)
         .offset((pagination.page - 1) * pagination.size)
@@ -358,8 +363,7 @@ export class SearchRepository {
       throw new Error(`Invalid value for 'numResults': ${numResults}`);
     }
 
-    return this.db.transaction().execute(async (trx) => {
-      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Face])}`.execute(trx);
+    return runVectorSearch(this.db, probes[VectorIndex.Face], async (trx) => {
       return await trx
         .with('cte', (qb) =>
           qb
@@ -369,7 +373,7 @@ export class SearchRepository {
             .select([
               'asset_face.id',
               'asset_face.personGroupId',
-              sql<number>`face_search.embedding <=> ${embedding}`.as('distance'),
+              embeddingDistance('face_search', embedding).as('distance'),
             ])
             .where('asset.ownerId', 'in', (eb) =>
               eb.selectFrom('user').select('user.id').where('user.clusterGroupId', '=', clusterGroupId),
@@ -389,18 +393,36 @@ export class SearchRepository {
                 ),
               ),
             )
-            .orderBy('distance')
+            .orderBy('distance', (ob) => (process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob))
             .limit(numResults),
         )
         .selectFrom('cte')
         .selectAll()
         .where('cte.distance', '<=', maxDistance)
+        .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.orderBy('distance'))
         .execute();
     });
   }
 
   @GenerateSql({ params: [DummyValue.STRING] })
   searchPlaces(placeName: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const words = placeName.match(/[\p{L}\p{N}]+/gu);
+      if (!words) {
+        return Promise.resolve([]);
+      }
+      const query = words.map((word) => '"' + word + '"*').join(' ');
+      return sql<Selectable<GeodataPlacesTable>>`
+        select p.* from geodata_search join geodata_places p on p.id = geodata_search.rowid
+        where geodata_search match ${query}
+        order by f_unaccent(p.name) = f_unaccent(${placeName}) desc,
+          instr(',' || f_unaccent(p.alternateNames) || ',', ',' || f_unaccent(${placeName}) || ',') > 0 desc,
+          bm25(geodata_search, 10, 4, 2, 1), p.id
+        limit 20`
+        .execute(this.db)
+        .then(({ rows }) => rows);
+    }
+
     return this.db
       .selectFrom('geodata_places')
       .selectAll()
@@ -428,6 +450,26 @@ export class SearchRepository {
 
   @GenerateSql({ params: [[DummyValue.UUID]] })
   getAssetsByCity(userIds: string[]) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const representatives = this.db
+        .selectFrom('asset')
+        .innerJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
+        .select((eb) => eb.fn.min('asset.id').as('assetId'))
+        .where('asset.ownerId', '=', anyUuid(userIds))
+        .where('asset.visibility', '=', AssetVisibility.Timeline)
+        .where('asset.type', '=', AssetType.Image)
+        .where('asset.deletedAt', 'is', null)
+        .where('asset_exif.city', 'is not', null)
+        .groupBy('asset_exif.city');
+      return this.db
+        .selectFrom('asset')
+        .$call(withExifInner)
+        .select(columns.searchAsset)
+        .where('asset.id', 'in', representatives)
+        .orderBy('asset_exif.city')
+        .execute();
+    }
+
     return this.db
       .withRecursive('cte', (qb) => {
         const base = qb
@@ -478,6 +520,17 @@ export class SearchRepository {
   }
 
   async upsert(assetId: string, embedding: string): Promise<void> {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const size = embeddingSize(embedding);
+      const result = await sql`insert into smart_search ("assetId", embedding)
+        select ${assetId}, ${embedding}
+        where ${size} = coalesce((select cast(value as integer) from system_metadata where key = 'ds-clip-dimension'), 512)
+        on conflict("assetId") do update set embedding = excluded.embedding`.execute(this.db);
+      if (!result.numAffectedRows) {
+        throw new Error('Invalid CLIP embedding dimension');
+      }
+      return;
+    }
     await this.db
       .insertInto('smart_search')
       .values({ assetId, embedding })
@@ -571,12 +624,13 @@ export class SearchRepository {
     options: Omit<AssetSearchBuilderV3Options, 'order'> & { embedding: string },
     scope: AssetSearchScope,
   ) {
-    return this.db.transaction().execute(async (trx) => {
-      await sql`set local vchordrq.probes = ${sql.lit(probes[VectorIndex.Clip])}`.execute(trx);
+    return runVectorSearch(this.db, probes[VectorIndex.Clip], async (trx) => {
       const items = await searchAssetBuilder(trx, options, scope)
         .select(columns.searchAsset)
         .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
-        .orderBy(sql`smart_search.embedding <=> ${options.embedding}`)
+        .orderBy(embeddingDistance('smart_search', options.embedding), (ob) =>
+          process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob,
+        )
         .orderBy('asset.id', 'asc')
         .limit(pagination.take + 1)
         .offset(pagination.skip ?? 0)
@@ -597,7 +651,8 @@ export class SearchRepository {
     return this.db
       .selectFrom('asset_exif')
       .select(field)
-      .distinctOn(field)
+      .$if(!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.distinctOn(field))
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.distinct().orderBy(field))
       .innerJoin('asset', 'asset.id', 'asset_exif.assetId')
       .where('ownerId', '=', anyUuid(userIds))
       .where('visibility', '=', AssetVisibility.Timeline)
