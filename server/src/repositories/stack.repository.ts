@@ -6,7 +6,7 @@ import { columns } from 'src/database.js';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { DB } from 'src/schema/index.js';
 import { StackTable } from 'src/schema/tables/stack.table.js';
-import { asUuid, withDefaultVisibility } from 'src/utils/database.js';
+import { asUuid, withTags as selectTags, withDefaultVisibility, withExifInner } from 'src/utils/database.js';
 
 export interface StackSearch {
   ownerId: string;
@@ -14,6 +14,19 @@ export interface StackSearch {
 }
 
 const withAssets = (eb: ExpressionBuilder<DB, 'stack'>, withTags = false) => {
+  if (process.env.IMMICH_MEDIA_BUCKET) {
+    return jsonArrayFrom(
+      eb
+        .selectFrom('asset')
+        .selectAll('asset')
+        .whereRef('asset.stackId', '=', 'stack.id')
+        .$call(withExifInner)
+        .$if(withTags, (qb) => qb.select(selectTags))
+        .where('asset.deletedAt', 'is', null)
+        .$call(withDefaultVisibility)
+        .orderBy('asset.fileCreatedAt', 'asc'),
+    ).as('assets');
+  }
   return jsonArrayFrom(
     eb
       .selectFrom('asset')
@@ -135,6 +148,17 @@ export class StackRepository {
   }
 
   update(id: string, entity: Updateable<StackTable>) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (tx) => {
+        await tx.updateTable('stack').set(entity).where('id', '=', id).execute();
+        return tx
+          .selectFrom('stack')
+          .selectAll()
+          .select((eb) => withAssets(eb, true))
+          .where('id', '=', id)
+          .executeTakeFirstOrThrow();
+      });
+    }
     return this.db
       .updateTable('stack')
       .set(entity)

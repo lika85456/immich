@@ -5,13 +5,14 @@ import {
   type Insertable,
   type Kysely,
   type NotNull,
+  type QueryCreator,
   type SelectQueryBuilder,
   type Selectable,
   type ShallowDehydrateObject,
   type Updateable,
 } from 'kysely';
-import { jsonArrayFrom } from 'kysely/helpers/postgres';
-import { isEmpty, isUndefined, omitBy } from 'lodash-es';
+import { jsonArrayFrom, jsonObjectFrom } from 'kysely/helpers/postgres';
+import { chunk, isEmpty, isUndefined, omitBy } from 'lodash-es';
 import { InjectKysely } from 'nestjs-kysely';
 import { JOBS_LIBRARY_PAGINATION_SIZE } from 'src/constants.js';
 import { LockableProperty, Stack } from 'src/database.js';
@@ -34,6 +35,7 @@ import { AssetJobStatusTable } from 'src/schema/tables/asset-job-status.table.js
 import { AssetMetadataTable } from 'src/schema/tables/asset-metadata.table.js';
 import { AssetTable } from 'src/schema/tables/asset.table.js';
 import {
+  ASSET_CHECKSUM_CONSTRAINT,
   anyUuid,
   asUuid,
   hasPeople,
@@ -142,8 +144,15 @@ type UpsertExifOptions = {
   lockedPropertiesBehavior: 'override' | 'append' | 'skip';
 };
 
+const sqlite = () => !!process.env.IMMICH_MEDIA_BUCKET;
+
 const distinctLocked = <T extends LockableProperty[] | null>(eb: ExpressionBuilder<DB, 'asset_exif'>, columns: T) =>
-  sql<T>`nullif(array(select distinct unnest(${eb.ref('asset_exif.lockedProperties')} || ${columns})), '{}')`;
+  sqlite()
+    ? sql<T>`(select nullif(json_group_array(value), '[]') from (
+        select value from json_each("asset_exif"."lockedProperties")
+        union select value from json_each(${JSON.stringify(columns)})
+      ))`
+    : sql<T>`nullif(array(select distinct unnest(${eb.ref('asset_exif.lockedProperties')} || ${columns})), '{}')`;
 
 const getBoundingCircle = (bbox: BoundingBox) => {
   const { west, south, east, north } = bbox;
@@ -185,10 +194,20 @@ export class AssetRepository {
       },
     ],
   })
-  async upsertExif({ exif, audio, video, keyframes, lockedPropertiesBehavior }: UpsertExifOptions): Promise<void> {
-    let query = this.db;
+  async upsertExif(options: UpsertExifOptions): Promise<void> {
+    if (sqlite() && (options.audio || options.video || options.keyframes)) {
+      return this.db.transaction().execute((tx) => this.writeExif(tx, options));
+    }
+
+    return this.writeExif(this.db, options);
+  }
+
+  private async writeExif(
+    query: QueryCreator<DB>,
+    { exif, audio, video, keyframes, lockedPropertiesBehavior }: UpsertExifOptions,
+  ) {
     if (audio) {
-      (query as any) = this.db.with('audio', (qb) =>
+      const upsert = (qb: QueryCreator<DB>) =>
         qb
           .insertInto('asset_audio')
           .values(audio)
@@ -199,12 +218,16 @@ export class AssetRepository {
               profile: ref('excluded.profile'),
               codecName: ref('excluded.codecName'),
             })),
-          ),
-      );
+          );
+      if (sqlite()) {
+        await upsert(query).execute();
+      } else {
+        query = query.with('audio', upsert);
+      }
     }
 
     if (video) {
-      (query as any) = query.with('video', (qb) =>
+      const upsert = (qb: QueryCreator<DB>) =>
         qb
           .insertInto('asset_video')
           .values(video)
@@ -227,12 +250,16 @@ export class AssetRepository {
               formatLongName: ref('excluded.formatLongName'),
               pixelFormat: ref('excluded.pixelFormat'),
             })),
-          ),
-      );
+          );
+      if (sqlite()) {
+        await upsert(query).execute();
+      } else {
+        query = query.with('video', upsert);
+      }
     }
 
     if (keyframes) {
-      (query as any) = query.with('keyframe', (qb) =>
+      const upsert = (qb: QueryCreator<DB>) =>
         qb
           .insertInto('asset_keyframe')
           .values(keyframes)
@@ -245,8 +272,12 @@ export class AssetRepository {
               packetCount: ref('excluded.packetCount'),
               outputFrames: ref('excluded.outputFrames'),
             })),
-          ),
-      );
+          );
+      if (sqlite()) {
+        await upsert(query).execute();
+      } else {
+        query = query.with('keyframe', upsert);
+      }
     }
 
     await query
@@ -258,7 +289,11 @@ export class AssetRepository {
           const skipLocked = <T extends keyof AssetExifTable>(col: T) =>
             eb
               .case()
-              .when(sql`${col}`, '=', eb.fn.any('asset_exif.lockedProperties'))
+              .when(
+                sqlite()
+                  ? sql<boolean>`${col} in (select value from json_each("asset_exif"."lockedProperties"))`
+                  : sql<boolean>`${col} = ${eb.fn.any('asset_exif.lockedProperties')}`,
+              )
               .then(eb.ref(`asset_exif.${col}`))
               .else(eb.ref(`excluded.${col}`))
               .end();
@@ -321,7 +356,7 @@ export class AssetRepository {
         ...options,
         lockedProperties: distinctLocked(eb, Object.keys(options) as LockableProperty[]),
       }))
-      .where('assetId', 'in', ids)
+      .$call((qb) => (sqlite() ? qb.where('assetId', '=', anyUuid(ids)) : qb.where('assetId', 'in', ids)))
       .execute();
   }
 
@@ -331,11 +366,13 @@ export class AssetRepository {
     return this.db
       .updateTable('asset_exif')
       .set((eb) => ({
-        dateTimeOriginal: sql`"dateTimeOriginal" + ${(delta ?? 0) + ' minute'}::interval`,
+        dateTimeOriginal: sqlite()
+          ? sql`strftime('%Y-%m-%dT%H:%M:%fZ', "dateTimeOriginal", ${(delta ?? 0) + ' minutes'})`
+          : sql`"dateTimeOriginal" + ${(delta ?? 0) + ' minute'}::interval`,
         timeZone,
         lockedProperties: distinctLocked(eb, ['dateTimeOriginal', 'timeZone']),
       }))
-      .where('assetId', 'in', ids)
+      .$call((qb) => (sqlite() ? qb.where('assetId', '=', anyUuid(ids)) : qb.where('assetId', 'in', ids)))
       .returning(['assetId', 'dateTimeOriginal', 'timeZone'])
       .execute();
   }
@@ -346,7 +383,12 @@ export class AssetRepository {
       .updateTable('asset_exif')
       .where('assetId', '=', assetId)
       .set((eb) => ({
-        lockedProperties: sql`nullif(array(select distinct property from unnest(${eb.ref('asset_exif.lockedProperties')}) property where not property = any(${properties})), '{}')`,
+        lockedProperties: sqlite()
+          ? sql`(select nullif(json_group_array(value), '[]') from (
+              select value from json_each("asset_exif"."lockedProperties")
+              except select value from json_each(${JSON.stringify(properties)})
+            ))`
+          : sql`nullif(array(select distinct property from unnest(${eb.ref('asset_exif.lockedProperties')}) property where not property = any(${properties})), '{}')`,
       }))
       .execute();
   }
@@ -444,7 +486,16 @@ export class AssetRepository {
   }
 
   create(asset: Insertable<AssetTable>) {
-    return this.db.insertInto('asset').values(asset).returningAll().executeTakeFirstOrThrow();
+    const insert = this.db.insertInto('asset').values(asset).returningAll();
+    if (sqlite()) {
+      return insert
+        .onConflict((oc) => oc.columns(['ownerId', 'checksum']).where('libraryId', 'is', null).doNothing())
+        .executeTakeFirstOrThrow(() =>
+          Object.assign(new Error('Duplicate asset checksum'), { constraint_name: ASSET_CHECKSUM_CONSTRAINT }),
+        );
+    }
+
+    return insert.executeTakeFirstOrThrow();
   }
 
   @ChunkedArray({ chunkSize: 4000 })
@@ -452,12 +503,65 @@ export class AssetRepository {
     if (assets.length === 0) {
       return [];
     }
+    if (sqlite() && assets.length > 1000) {
+      return this.db.transaction().execute(async (tx) => {
+        const ids: string[] = [];
+        for (const batch of chunk(assets, 1000)) {
+          const rows = await tx.insertInto('asset').values(batch).returning('id').execute();
+          ids.push(...rows.map(({ id }) => id));
+        }
+        return ids;
+      });
+    }
     const ids = await this.db.insertInto('asset').values(assets).returning('id').execute();
     return ids.map(({ id }) => id);
   }
 
   @GenerateSql({ params: [DummyValue.UUID, { year: 2000, day: 1, month: 1 }] })
   getByDayOfYear(ownerIds: string[], { year, day, month }: YearMonthDay) {
+    if (sqlite()) {
+      const assetYear = sql<number>`cast(strftime('%Y', "localDateTime") as integer)`;
+      return this.db
+        .with('ranked', (qb) =>
+          qb
+            .selectFrom('asset')
+            .innerJoin('asset_job_status', 'asset.id', 'asset_job_status.assetId')
+            .select(['asset.id', 'asset.localDateTime', assetYear.as('year')])
+            .select(
+              sql<number>`row_number() over (partition by ${assetYear} order by "localDateTime", "id")`.as('rank'),
+            )
+            .where(assetYear, '<', year)
+            .where(
+              sql`strftime('%m-%d', "localDateTime")`,
+              '=',
+              `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+            )
+            .where('asset.ownerId', '=', anyUuid(ownerIds))
+            .where('asset.visibility', '=', AssetVisibility.Timeline)
+            .where('asset.deletedAt', 'is', null)
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom('asset_file')
+                  .select('asset_file.id')
+                  .whereRef('asset_file.assetId', '=', 'asset.id')
+                  .where('asset_file.type', '=', AssetFileType.Preview),
+              ),
+            ),
+        )
+        .selectFrom('ranked')
+        .select([
+          'year',
+          sql<
+            { id: string; localDateTime: string }[]
+          >`json_group_array(json_object('id', id, 'localDateTime', "localDateTime"))`.as('assets'),
+        ])
+        .where('rank', '<=', 20)
+        .groupBy('year')
+        .orderBy('year', 'desc')
+        .execute();
+    }
+
     return this.db
       .with('res', (qb) =>
         qb
@@ -592,8 +696,30 @@ export class AssetRepository {
           .$if(!stack!.assets, (qb) =>
             qb.select((eb) => eb.fn.toJson(eb.table('stack')).$castTo<Stack | null>().as('stack')),
           )
-          .$if(!!stack!.assets, (qb) =>
-            qb
+          .$if(!!stack!.assets, (qb) => {
+            if (sqlite()) {
+              return qb.select((eb) =>
+                jsonObjectFrom(
+                  eb
+                    .selectFrom('stack')
+                    .selectAll('stack')
+                    .whereRef('stack.id', '=', 'asset.stackId')
+                    .select((eb) =>
+                      jsonArrayFrom(
+                        eb
+                          .selectFrom('asset')
+                          .selectAll('asset')
+                          .whereRef('asset.stackId', '=', 'stack.id')
+                          .whereRef('asset.id', '!=', 'stack.primaryAssetId')
+                          .where('asset.deletedAt', 'is', null)
+                          .where('asset.visibility', '=', AssetVisibility.Timeline)
+                          .orderBy('asset.fileCreatedAt', 'asc'),
+                      ).as('assets'),
+                    ),
+                ).as('stack'),
+              );
+            }
+            return qb
               .leftJoinLateral(
                 (eb) =>
                   eb
@@ -612,8 +738,8 @@ export class AssetRepository {
                     .as('stacked_assets'),
                 (join) => join.on('stack.id', 'is not', null),
               )
-              .select((eb) => eb.fn.toJson(eb.table('stacked_assets')).as('stack')),
-          ),
+              .select((eb) => eb.fn.toJson(eb.table('stacked_assets')).as('stack'));
+          }),
       )
       .$if(!!files, (qb) => qb.select(withFiles))
       .$if(!!tags, (qb) => qb.select(withTags))
@@ -639,6 +765,20 @@ export class AssetRepository {
     const value = omitBy(asset, isUndefined);
     delete value.id;
     if (!isEmpty(value)) {
+      if (sqlite()) {
+        return this.db.transaction().execute(async (tx) => {
+          await tx.updateTable('asset').set(asset).where('id', '=', asset.id).execute();
+          return tx
+            .selectFrom('asset')
+            .where('asset.id', '=', asset.id)
+            .selectAll('asset')
+            .$call(withExif)
+            .select(withFaces)
+            .select(withEdits)
+            .executeTakeFirst();
+        });
+      }
+
       return this.db
         .with('asset', (qb) => qb.updateTable('asset').set(asset).where('id', '=', asUuid(asset.id)).returningAll())
         .selectFrom('asset')
@@ -746,20 +886,29 @@ export class AssetRepository {
       .where('deletedAt', 'is', null)
       .groupBy(date)
       .orderBy('date', 'asc')
-      .execute();
+      .execute()
+      .then((rows) => (sqlite() ? rows.map(({ date, count }) => ({ date: new Date(date), count })) : rows));
   }
 
   @GenerateSql({ params: [{}, { user: { id: DummyValue.UUID } }] })
   async getTimeBuckets(options: TimeBucketOptions, auth: AuthDto): Promise<TimeBucketItem[]> {
+    const source = sqlite() ? 'bucket_dates' : 'asset';
+    const column = options.orderBy === AssetOrderBy.CreatedAt ? 'asset.createdAt' : 'asset.localDateTime';
+    const month = sqlite()
+      ? sql<string>`strftime('%Y-%m-01', ${sql.ref(column)})`
+      : truncatedDate<string>(options.orderBy);
     return this.db
-      .with('asset', (qb) =>
+      .with(source, (qb) =>
         qb
           .selectFrom('asset')
-          .select(truncatedDate<Date>(options.orderBy).as('timeBucket'))
+          .select(month.as('timeBucket'))
           .$if(!!options.isTrashed, (qb) => qb.where('asset.status', '!=', AssetStatus.Deleted))
           .where('asset.deletedAt', options.isTrashed ? 'is not' : 'is', null)
           .$if(!!options.bbox, (qb) => {
             const bbox = options.bbox!;
+            if (sqlite()) {
+              return withBoundingBox(qb.innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId'), bbox);
+            }
             const circle = getBoundingCircle(bbox);
 
             const withBoundingCircle = qb
@@ -785,7 +934,12 @@ export class AssetRepository {
               .leftJoin('stack', (join) =>
                 join.onRef('stack.id', '=', 'asset.stackId').onRef('stack.primaryAssetId', '=', 'asset.id'),
               )
-              .where((eb) => eb.or([eb('asset.stackId', 'is', null), eb(eb.table('stack'), 'is not', null)])),
+              .where((eb) =>
+                eb.or([
+                  eb('asset.stackId', 'is', null),
+                  sqlite() ? eb('stack.id', 'is not', null) : eb(eb.table('stack'), 'is not', null),
+                ]),
+              ),
           )
           .$if(!!options.userIds, (qb) =>
             qb.where((eb) => {
@@ -801,8 +955,12 @@ export class AssetRepository {
           )
           .$if(!!options.tagId, (qb) => withTagId(qb, options.tagId!)),
       )
-      .selectFrom('asset')
-      .select(sql<string>`("timeBucket" AT TIME ZONE 'UTC')::date::text`.as('timeBucket'))
+      .selectFrom(source)
+      .select(
+        (sqlite() ? sql<string>`"timeBucket"` : sql<string>`("timeBucket" AT TIME ZONE 'UTC')::date::text`).as(
+          'timeBucket',
+        ),
+      )
       .select((eb) => eb.fn.countAll<number>().as('count'))
       .groupBy('timeBucket')
       .orderBy('timeBucket', options.order ?? 'desc')
@@ -812,127 +970,200 @@ export class AssetRepository {
   @GenerateSql({
     params: [DummyValue.TIME_BUCKET, { withStacked: true }, { user: { id: DummyValue.UUID } }],
   })
-  getTimeBucket(timeBucket: string, options: TimeBucketOptions, auth: AuthDto) {
+  async getTimeBucket(timeBucket: string, options: TimeBucketOptions, auth: AuthDto) {
     const order = options.order ?? 'desc';
     const bucket = timeBucket.replace(/^[+-]/, '');
-    const query = this.db
-      .with('cte', (qb) =>
-        qb
-          .selectFrom('asset')
-          .innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId')
-          .select((eb) => [
-            'asset.duration',
-            'asset.id',
-            'asset.visibility',
-            sql`asset."isFavorite" and asset."ownerId" = ${auth.user.id}`.as('isFavorite'),
-            sql`asset.type = 'IMAGE'`.as('isImage'),
-            sql`asset."deletedAt" is not null`.as('isTrashed'),
-            'asset.livePhotoVideoId',
-            sql`extract(epoch from (asset."localDateTime" AT TIME ZONE 'UTC' - asset."fileCreatedAt" at time zone 'UTC'))::real / 3600`.as(
-              'localOffsetHours',
-            ),
-            'asset.ownerId',
-            'asset.status',
-            sql`asset."fileCreatedAt" at time zone 'utc'`.as('fileCreatedAt'),
-            sql`asset."createdAt" at time zone 'utc'`.as('createdAt'),
-            eb.fn('encode', ['asset.thumbhash', sql.lit('base64')]).as('thumbhash'),
-            'asset_exif.projectionType',
-            eb.fn
-              .coalesce(
-                eb
-                  .case()
-                  .when(sql`asset."height" = 0 or asset."width" = 0`)
-                  .then(eb.lit(1))
-                  .else(sql`round(asset."width"::numeric / asset."height"::numeric, 3)`)
-                  .end(),
-                eb.lit(1),
-              )
-              .as('ratio'),
-          ])
-          .$if(!isMetadataHidden(auth), (qb) => qb.select(['asset_exif.city', 'asset_exif.country']))
-          .$if(!!options.withCoordinates, (qb) => qb.select(['asset_exif.latitude', 'asset_exif.longitude']))
-          .where('asset.deletedAt', options.isTrashed ? 'is not' : 'is', null)
-          .$if(options.visibility === undefined, withDefaultVisibility)
-          .$if(!!options.visibility, (qb) => qb.where('asset.visibility', '=', options.visibility!))
-          .$if(!!options.bbox, (qb) => {
-            const bbox = options.bbox!;
-            const circle = getBoundingCircle(bbox);
+    const cte = this.db.with('cte', (qb) =>
+      qb
+        .selectFrom('asset')
+        .innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId')
+        .select((eb) => [
+          'asset.duration',
+          'asset.id',
+          'asset.visibility',
+          sql`asset."isFavorite" and asset."ownerId" = ${auth.user.id}`.as('isFavorite'),
+          sql`asset.type = 'IMAGE'`.as('isImage'),
+          sql`asset."deletedAt" is not null`.as('isTrashed'),
+          'asset.livePhotoVideoId',
+          (sqlite()
+            ? sql`round((unixepoch(asset."localDateTime", 'subsec') - unixepoch(asset."fileCreatedAt", 'subsec')) * 1000) / 3600000.0`
+            : sql`extract(epoch from (asset."localDateTime" AT TIME ZONE 'UTC' - asset."fileCreatedAt" at time zone 'UTC'))::real / 3600`
+          ).as('localOffsetHours'),
+          'asset.ownerId',
+          'asset.status',
+          sql`asset."fileCreatedAt" at time zone 'utc'`.as('fileCreatedAt'),
+          sql`asset."createdAt" at time zone 'utc'`.as('createdAt'),
+          sqlite()
+            ? sql`immich_base64(asset.thumbhash)`.as('thumbhash')
+            : eb.fn('encode', ['asset.thumbhash', sql.lit('base64')]).as('thumbhash'),
+          'asset_exif.projectionType',
+          eb.fn
+            .coalesce(
+              eb
+                .case()
+                .when(sql`asset."height" = 0 or asset."width" = 0`)
+                .then(eb.lit(1))
+                .else(
+                  sqlite()
+                    ? sql`round(1.0 * asset.width / asset.height, 3)`
+                    : sql`round(asset."width"::numeric / asset."height"::numeric, 3)`,
+                )
+                .end(),
+              eb.lit(1),
+            )
+            .as('ratio'),
+        ])
+        .$if(!isMetadataHidden(auth), (qb) => qb.select(['asset_exif.city', 'asset_exif.country']))
+        .$if(!!options.withCoordinates, (qb) => qb.select(['asset_exif.latitude', 'asset_exif.longitude']))
+        .where('asset.deletedAt', options.isTrashed ? 'is not' : 'is', null)
+        .$if(options.visibility === undefined, withDefaultVisibility)
+        .$if(!!options.visibility, (qb) => qb.where('asset.visibility', '=', options.visibility!))
+        .$if(!!options.bbox, (qb) => {
+          const bbox = options.bbox!;
+          if (sqlite()) {
+            return withBoundingBox(qb, bbox);
+          }
+          const circle = getBoundingCircle(bbox);
 
-            const withBoundingCircle = qb.where(
-              sql`earth_box(ll_to_earth_public(${circle.centerLatitude}, ${circle.centerLongitude}), ${circle.radius})`,
-              '@>',
-              sql`ll_to_earth_public(asset_exif.latitude, asset_exif.longitude)`,
-            );
+          const withBoundingCircle = qb.where(
+            sql`earth_box(ll_to_earth_public(${circle.centerLatitude}, ${circle.centerLongitude}), ${circle.radius})`,
+            '@>',
+            sql`ll_to_earth_public(asset_exif.latitude, asset_exif.longitude)`,
+          );
 
-            return withBoundingBox(withBoundingCircle, bbox);
-          })
-          .$if(options.orderBy === AssetOrderBy.CreatedAt, (qb) =>
-            qb
-              .where('asset.createdAt', '>=', sql<Date>`${bucket}::timestamp AT TIME ZONE 'UTC'`)
-              .where('asset.createdAt', '<', sql<Date>`(${bucket}::timestamp + interval '1 month') AT TIME ZONE 'UTC'`),
-          )
-          .$if(options.orderBy !== AssetOrderBy.CreatedAt, (qb) =>
-            qb.where(truncatedDate(options.orderBy), '=', bucket),
-          )
-          .$if(!!options.albumId, (qb) =>
-            qb.where((eb) =>
-              eb.exists(
-                eb
-                  .selectFrom('album_asset')
-                  .whereRef('album_asset.assetId', '=', 'asset.id')
-                  .where('album_asset.albumId', '=', asUuid(options.albumId!)),
-              ),
+          return withBoundingBox(withBoundingCircle, bbox);
+        })
+        .$if(sqlite(), (qb) => {
+          if (options.orderBy !== AssetOrderBy.CreatedAt) {
+            return qb.where(sql`strftime('%Y-%m', asset."localDateTime")`, '=', sql`strftime('%Y-%m', ${bucket})`);
+          }
+          return qb
+            .where('asset.createdAt', '>=', sql<Date>`strftime('%Y-%m-%dT00:00:00.000Z', ${bucket})`)
+            .where('asset.createdAt', '<', sql<Date>`strftime('%Y-%m-%dT00:00:00.000Z', ${bucket}, '+1 month')`);
+        })
+        .$if(!sqlite() && options.orderBy === AssetOrderBy.CreatedAt, (qb) =>
+          qb
+            .where('asset.createdAt', '>=', sql<Date>`${bucket}::timestamp AT TIME ZONE 'UTC'`)
+            .where('asset.createdAt', '<', sql<Date>`(${bucket}::timestamp + interval '1 month') AT TIME ZONE 'UTC'`),
+        )
+        .$if(!sqlite() && options.orderBy !== AssetOrderBy.CreatedAt, (qb) =>
+          qb.where(truncatedDate(options.orderBy), '=', bucket),
+        )
+        .$if(!!options.albumId, (qb) =>
+          qb.where((eb) =>
+            eb.exists(
+              eb
+                .selectFrom('album_asset')
+                .whereRef('album_asset.assetId', '=', 'asset.id')
+                .where('album_asset.albumId', '=', asUuid(options.albumId!)),
             ),
-          )
-          .$if(!!options.personId, (qb) => hasPeople(qb, [options.personId!]))
-          .$if(!!options.userIds, (qb) =>
-            qb.where((eb) => {
-              const isOwner = eb('asset.ownerId', '=', anyUuid(options.userIds!));
-              return options.personId ? eb.or([isOwner, inSharedAlbum(auth.user.id, 'asset.id')]) : isOwner;
-            }),
-          )
-          .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
-          .$if(!!options.withStacked, (qb) =>
-            qb
-              .where((eb) =>
-                eb.not(
-                  eb.exists(
-                    eb
-                      .selectFrom('stack')
-                      .whereRef('stack.id', '=', 'asset.stackId')
-                      .whereRef('stack.primaryAssetId', '!=', 'asset.id'),
-                  ),
+          ),
+        )
+        .$if(!!options.personId, (qb) => hasPeople(qb, [options.personId!]))
+        .$if(!!options.userIds, (qb) =>
+          qb.where((eb) => {
+            const isOwner = eb('asset.ownerId', '=', anyUuid(options.userIds!));
+            return options.personId ? eb.or([isOwner, inSharedAlbum(auth.user.id, 'asset.id')]) : isOwner;
+          }),
+        )
+        .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
+        .$if(!!options.withStacked, (qb) =>
+          qb
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb
+                    .selectFrom('stack')
+                    .whereRef('stack.id', '=', 'asset.stackId')
+                    .whereRef('stack.primaryAssetId', '!=', 'asset.id'),
                 ),
-              )
-              .leftJoinLateral(
-                (eb) =>
+              ),
+            )
+            .$call((qb) => {
+              if (sqlite()) {
+                return qb.select((eb) =>
                   eb
                     .selectFrom('asset as stacked')
-                    .select(sql`array[stacked."stackId"::text, count('stacked')::text]`.as('stack'))
+                    .select(sql`json_array(stacked."stackId", cast(count(*) as text))`.as('stack'))
                     .whereRef('stacked.stackId', '=', 'asset.stackId')
                     .where('stacked.deletedAt', 'is', null)
                     .where('stacked.visibility', '=', AssetVisibility.Timeline)
                     .groupBy('stacked.stackId')
-                    .as('stacked_assets'),
-                (join) => join.onTrue(),
-              )
-              .select('stack'),
-          )
-          .$if(!!options.assetType, (qb) => qb.where('asset.type', '=', options.assetType!))
-          .$if(options.isDuplicate !== undefined, (qb) =>
-            qb.where('asset.duplicateId', options.isDuplicate ? 'is not' : 'is', null),
-          )
-          .$if(!!options.isTrashed, (qb) => qb.where('asset.status', '!=', AssetStatus.Deleted))
-          .$if(!!options.tagId, (qb) => withTagId(qb, options.tagId!))
-          .orderBy(
-            options.orderBy === AssetOrderBy.CreatedAt
-              ? sql`"createdAt"`
+                    .as('stack'),
+                );
+              }
+              return qb
+                .leftJoinLateral(
+                  (eb) =>
+                    eb
+                      .selectFrom('asset as stacked')
+                      .select(sql`array[stacked."stackId"::text, count('stacked')::text]`.as('stack'))
+                      .whereRef('stacked.stackId', '=', 'asset.stackId')
+                      .where('stacked.deletedAt', 'is', null)
+                      .where('stacked.visibility', '=', AssetVisibility.Timeline)
+                      .groupBy('stacked.stackId')
+                      .as('stacked_assets'),
+                  (join) => join.onTrue(),
+                )
+                .select('stack');
+            }),
+        )
+        .$if(!!options.assetType, (qb) => qb.where('asset.type', '=', options.assetType!))
+        .$if(options.isDuplicate !== undefined, (qb) =>
+          qb.where('asset.duplicateId', options.isDuplicate ? 'is not' : 'is', null),
+        )
+        .$if(!!options.isTrashed, (qb) => qb.where('asset.status', '!=', AssetStatus.Deleted))
+        .$if(!!options.tagId, (qb) => withTagId(qb, options.tagId!))
+        .orderBy(
+          options.orderBy === AssetOrderBy.CreatedAt
+            ? sql`"createdAt"`
+            : sqlite()
+              ? sql`date(asset."localDateTime")`
               : sql`(asset."localDateTime" AT TIME ZONE 'UTC')::date`,
-            order,
-          )
-          .orderBy('asset.fileCreatedAt', order)
-          .orderBy('asset.originalFileName', order),
-      )
+          order,
+        )
+        .orderBy('asset.fileCreatedAt', order)
+        .orderBy('asset.originalFileName', order),
+    );
+
+    if (sqlite()) {
+      const fields = [
+        'duration',
+        'id',
+        'visibility',
+        'isFavorite',
+        'isImage',
+        'isTrashed',
+        'livePhotoVideoId',
+        'fileCreatedAt',
+        'localOffsetHours',
+        'createdAt',
+        'ownerId',
+        'projectionType',
+        'ratio',
+        'status',
+        'thumbhash',
+        ...(isMetadataHidden(auth) ? [] : ['city', 'country']),
+        ...(options.withCoordinates ? ['latitude', 'longitude'] : []),
+        ...(options.withStacked ? ['stack'] : []),
+      ];
+      const arrays = fields.map((field) => {
+        let value = sql.ref(field);
+        if (['isFavorite', 'isImage', 'isTrashed'].includes(field)) {
+          value = sql`json(case when ${value} then 'true' else 'false' end)`;
+        } else if (field === 'stack') {
+          value = sql`json(${value})`;
+        }
+        return sql`${sql.lit(field)}, json_group_array(${value})`;
+      });
+      const { timelineJson } = await cte
+        .selectFrom('cte')
+        .select(sql<string>`json_object(${sql.join(arrays)})`.as('timelineJson'))
+        .executeTakeFirstOrThrow();
+      return { assets: timelineJson };
+    }
+
+    const query = cte
       .with('agg', (qb) =>
         qb
           .selectFrom('cte')
@@ -990,7 +1221,7 @@ export class AssetRepository {
       .selectFrom('asset')
       .innerJoin('asset_exif', 'asset.id', 'asset_exif.assetId')
       .innerJoin('cities', 'asset_exif.city', 'cities.city')
-      .distinctOn('asset_exif.city')
+      .$call((qb) => (sqlite() ? qb.groupBy('asset_exif.city') : qb.distinctOn('asset_exif.city')))
       .select(['assetId as data', 'asset_exif.city as value'])
       .$narrowType<{ value: NotNull }>()
       .where('ownerId', '=', asUuid(ownerId))
@@ -1097,9 +1328,22 @@ export class AssetRepository {
         .where('asset.libraryId', '=', asUuid(libraryId))
         .where('asset.isOffline', '=', false)
         .where('asset.isExternal', '=', true);
-      await sql`declare offline_check no scroll cursor for ${query}`.execute(trx);
+      if (!sqlite()) {
+        await sql`declare offline_check no scroll cursor for ${query}`.execute(trx);
+      }
 
+      let lastId: string | undefined;
       const fetchBatch = async () => {
+        if (sqlite()) {
+          const rows = await query
+            .$if(!!lastId, (qb) => qb.where('asset.id', '>', lastId!))
+            .orderBy('asset.id')
+            .limit(JOBS_LIBRARY_PAGINATION_SIZE)
+            .execute();
+          lastId = rows.at(-1)?.id;
+          return rows;
+        }
+
         const { rows } = await sql<{ id: string; originalPath: string }>`
           fetch ${sql.lit(JOBS_LIBRARY_PAGINATION_SIZE)} from offline_check
         `.execute(trx);
@@ -1131,7 +1375,12 @@ export class AssetRepository {
   @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
   async filterNewExternalAssetPaths(libraryId: string, paths: string[]): Promise<string[]> {
     const result = await this.db
-      .selectFrom(unnest(paths).as('path'))
+      .selectFrom(
+        (sqlite()
+          ? sql<Record<string, string>>`(select value as path from json_each(${JSON.stringify(paths)}))`
+          : unnest(paths)
+        ).as('path'),
+      )
       .select('path')
       .where((eb) =>
         eb.not(

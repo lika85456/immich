@@ -8,14 +8,31 @@ import {
   VideoStreamSessionTable,
   VideoStreamVariantTable,
 } from 'src/schema/tables/video-stream.table.js';
-import { withAudioStream, withVideoFormat, withVideoPackets, withVideoStream } from 'src/utils/database.js';
+import {
+  VIDEO_STREAM_SESSION_PK_CONSTRAINT,
+  withAudioStream,
+  withVideoFormat,
+  withVideoPackets,
+  withVideoStream,
+} from 'src/utils/database.js';
 
 @Injectable()
 export class VideoStreamRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   createSession(session: Insertable<VideoStreamSessionTable>) {
-    return this.db.insertInto('video_stream_session').values(session).returning(['id']).executeTakeFirstOrThrow();
+    const insert = this.db.insertInto('video_stream_session').values(session).returning(['id']);
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return insert
+        .onConflict((oc) => oc.column('id').doNothing())
+        .executeTakeFirstOrThrow(() =>
+          Object.assign(new Error('Duplicate video stream session'), {
+            constraint_name: VIDEO_STREAM_SESSION_PK_CONSTRAINT,
+          }),
+        );
+    }
+
+    return insert.executeTakeFirstOrThrow();
   }
 
   createVariant(variant: Insertable<VideoStreamVariantTable>) {

@@ -86,13 +86,14 @@ export class AssetJobRepository {
             ];
 
             if (options.fullsizeEnabled) {
-              const isWebUnsupported = sql.join(
-                Object.keys(mimeTypes.webUnsupportedImage).map((ext) => sql.lit(`%${ext}`)),
-              );
+              const extensions = Object.keys(mimeTypes.webUnsupportedImage).map((ext) => sql.lit(`%${ext}`));
+              const fileName = sql<string>`f_unaccent(asset."originalFileName")`;
               conditions.push(
                 and([
                   not(exists(file(AssetFileType.FullSize))),
-                  eb(sql`f_unaccent(asset."originalFileName")`, 'like', sql`any(array[${isWebUnsupported}]::text[])`),
+                  process.env.IMMICH_MEDIA_BUCKET
+                    ? or(extensions.map((extension) => eb(fileName, 'like', extension)))
+                    : eb(fileName, 'like', sql<string>`any(array[${sql.join(extensions)}]::text[])`),
                 ]),
               );
             }
@@ -291,33 +292,57 @@ export class AssetJobRepository {
       ])
       .$call(withExif)
       .select(withFiles)
-      .leftJoinLateral(
-        (eb) =>
-          eb
-            .selectFrom('stack')
-            .whereRef('stack.id', '=', 'asset.stackId')
-            .select((eb) => [
-              'stack.id',
-              'stack.primaryAssetId',
-              jsonArrayFrom(
-                eb
-                  .selectFrom('asset as stack_asset')
-                  .select(['stack_asset.id'])
-                  .whereRef('stack_asset.stackId', '=', 'stack.id')
-                  .whereRef('stack_asset.id', '!=', 'stack.primaryAssetId')
-                  .where('stack_asset.visibility', '=', sql.val(AssetVisibility.Timeline))
-                  .where('stack_asset.status', '!=', sql.val(AssetStatus.Deleted)),
-              ).as('assets'),
-            ])
-            .as('stack_result'),
-        (join) => join.onTrue(),
-      )
-      .select((eb) =>
-        eb.fn
-          .toJson(eb.table('stack_result'))
-          .$castTo<{ id: string; primaryAssetId: string; assets: { id: string }[] } | null>()
-          .as('stack'),
-      )
+      .$call((qb) => {
+        if (process.env.IMMICH_MEDIA_BUCKET) {
+          return qb.select((eb) =>
+            jsonObjectFrom(
+              eb
+                .selectFrom('stack')
+                .whereRef('stack.id', '=', 'asset.stackId')
+                .select(['stack.id', 'stack.primaryAssetId'])
+                .select((eb) =>
+                  jsonArrayFrom(
+                    eb
+                      .selectFrom('asset')
+                      .select('asset.id')
+                      .whereRef('asset.stackId', '=', 'stack.id')
+                      .whereRef('asset.id', '!=', 'stack.primaryAssetId')
+                      .where('asset.visibility', '=', AssetVisibility.Timeline)
+                      .where('asset.status', '!=', AssetStatus.Deleted),
+                  ).as('assets'),
+                ),
+            ).as('stack'),
+          );
+        }
+        return qb
+          .leftJoinLateral(
+            (eb) =>
+              eb
+                .selectFrom('stack')
+                .whereRef('stack.id', '=', 'asset.stackId')
+                .select((eb) => [
+                  'stack.id',
+                  'stack.primaryAssetId',
+                  jsonArrayFrom(
+                    eb
+                      .selectFrom('asset as stack_asset')
+                      .select(['stack_asset.id'])
+                      .whereRef('stack_asset.stackId', '=', 'stack.id')
+                      .whereRef('stack_asset.id', '!=', 'stack.primaryAssetId')
+                      .where('stack_asset.visibility', '=', sql.val(AssetVisibility.Timeline))
+                      .where('stack_asset.status', '!=', sql.val(AssetStatus.Deleted)),
+                  ).as('assets'),
+                ])
+                .as('stack_result'),
+            (join) => join.onTrue(),
+          )
+          .select((eb) =>
+            eb.fn
+              .toJson(eb.table('stack_result'))
+              .$castTo<{ id: string; primaryAssetId: string; assets: { id: string }[] } | null>()
+              .as('stack'),
+          );
+      })
       .where('asset.id', '=', id)
       .executeTakeFirst();
   }
