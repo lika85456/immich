@@ -1,37 +1,79 @@
-# Chunked-upload fork
+# Immich on Durable Stack
 
-Upstream Immich with one addition: large uploads in chunks, so videos over 100 MB back up
-through a Cloudflare Tunnel. Cloudflare Free rejects any request body over 100 MB with `413`,
-and upstream sends each asset as one `POST /api/assets`.
+The `durable-stack` branch adds S3 media storage and resumable uploads to the Immich fork.
+See [Durable Stack deployment and verification](ds/README.md) for the runtime, storage
+layout, deployment commands and operational checks.
 
-## What changes
+## Upload clients
 
-| Part | Files |
+Cloudflare enforces its request limit before a request reaches the server. With a 100 MB
+limit, the clients below switch to 8 MiB requests for files over 90 MiB. Smaller files use
+Immich's ordinary multipart upload.
+
+| Client | Large files |
 |---|---|
-| Server routes | `server/src/controllers/chunked-upload.controller.ts`, `server/src/services/chunked-upload.service.ts`, `server/src/dtos/chunked-upload.dto.ts`, one line each in `server/src/controllers/index.ts` and `server/src/services/index.ts` |
-| Android client | `mobile/lib/repositories/chunked_upload.dart`, one inserted call in `UploadRepository.uploadFile` |
-| Release builds | `.github/workflows/fork-release.yml` |
+| Web app from this branch | Upload from the file picker, drag and drop, albums, locked folder or an upload-enabled shared link. Selecting the same file again resumes an interrupted transfer. |
+| Android APK from the `chunked` fork | The existing backup client resumes uploads on a later run. |
+| CLI built from this branch | `immich upload` resumes the same file and transfers an accompanying XMP sidecar separately. |
+| Stock mobile apps, stock CLI and other clients using a single multipart request | The tunnel limit still applies. Use the fork's web uploader, CLI or Android client for large files. |
 
-Files over 90 MiB go through the new routes in 8 MiB chunks. Smaller files, iOS, the web
-app and servers without the routes keep the upstream path. The routes are not in the
-OpenAPI spec, so no generated SDK changes.
+Android and the CLI probe the server and fall back to multipart when the required
+chunk endpoints return 404. The web app requires a matching server. The routes are
+excluded from the generated OpenAPI SDK.
 
 ## Protocol
 
-`id` is `sha1("<deviceId>|<deviceAssetId>|<originalFileName>|<size>|<fileModifiedAt>")` in hex.
-The same file always gets the same id, so a later backup run resumes it.
+Clients choose a stable 40-character lowercase hex upload ID. The web app uses the file's
+SHA-1 checksum. Android hashes its device and file metadata. The CLI hashes the absolute
+path, size, timestamps and available checksums. The CLI's `--skip-hash` option skips the
+asset checksum. The server always hashes the assembled file.
 
-- `PUT /api/chunked-upload/:id` with `Upload-Offset`, `Upload-Length` and raw bytes. The
-  answer is `200 {"size": n}`. A wrong offset gets `409 {"size": n}`, and the client
-  continues from `n`. Another request on the same id gets `423`. The size of the part file
-  under `upload/<userId>/chunked/` is the only upload state.
-- `POST /api/chunked-upload/:id/finish` with `{originalFileName, size, fields}`, where
-  `fields` are the multipart fields of `POST /api/assets`. The server hashes and moves the
-  part, then calls the normal upload code, so quota, duplicates and live photos behave as
-  upstream. The answer is the `POST /api/assets` answer, or `202` after 20 s, and the client
-  asks again.
+1. Send an empty `PUT /api/chunked-upload/:id` with `Content-Type: application/octet-stream`,
+   `Upload-Offset: 0` and `Upload-Length` set to the total file size in bytes. Use the
+   returned `size` to resume. For XMP, the CLI uses `PUT /api/chunked-upload/:id/sidecar`
+   with its own offset and length.
+2. Send raw bytes to the same URL with the current `Upload-Offset`. A successful write
+   returns `200 {"size": n}`. A stale offset returns `409 {"size": n}`. Continue from
+   byte `n` in either case. A concurrent write or finish returns 423. Retry with backoff.
+3. Send `POST /api/chunked-upload/:id/finish` with JSON containing `originalFileName`,
+   `size` and `fields` (the non-file fields from `POST /api/assets`). Optional fields
+   are `checksum` (hex SHA-1) and `sidecar` (an object containing `size` and `checksum`).
+   A mismatched checksum discards the affected part. The server hands both files to the
+   normal upload path for permissions, quota, duplication checks, storage and processing.
+   A finish taking longer than 20 seconds returns 202. Repeat the same finish request
+   until it returns 201 for a new asset or 200 for a duplicate.
 
-Parts older than 48 hours are deleted when the same user starts a new chunked upload.
+Use the same session, API key or upload-enabled shared link on every request.
+The server isolates parts by owner and link ID. Sidecar uploads require a session or API
+key with upload permission. Each request can carry up to 16 MiB and each file up to
+64 GiB, subject to quota and free staging space. The server checks for 1 GiB of free
+space beyond the remaining file size.
+
+Incomplete parts stay on local storage under `upload/<userId>/chunked/`. Resumption
+depends on this cache surviving. A new transfer by the same user triggers cleanup of
+other inactive parts older than 48 hours. A single API process coordinates writes and
+keeps finish results for one hour. Completed uploads go through the private S3 binding.
+
+## Upload checks
+
+The server suite covers interrupted transfers, concurrent writers, quota, stale parts,
+shared links, checksums, sidecars and repeated finishes. The web and CLI suites include
+101 MiB file tests. The gateway suite uses local HTTP servers to verify streaming,
+authorization and byte ranges.
+
+```sh
+pnpm --filter immich test --run src/services/chunked-upload.service.spec.ts src/controllers/index.spec.ts
+pnpm --filter @immich/cli test --run
+pnpm --filter immich-web test --run
+pnpm --filter immich-web build
+pnpm --filter immich-web test:medium
+node --test fork/ds/worker.test.mjs
+```
+
+## Maintaining the original Android fork
+
+The release procedure below applies to the separate `chunked` branch. Deploy this
+branch with the [Durable Stack instructions](ds/README.md).
 
 ## Update to a new upstream release
 
