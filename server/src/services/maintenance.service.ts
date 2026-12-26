@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { OnEvent } from 'src/decorators.js';
 import {
   MaintenanceAuthDto,
@@ -40,6 +40,12 @@ export class MaintenanceService extends BaseService {
   }
 
   async startMaintenance(action: SetMaintenanceModeDto, username: string): Promise<{ jwt: string }> {
+    if (process.env.IMMICH_MEDIA_BUCKET && action.action === MaintenanceAction.Rollback) {
+      throw new BadRequestException(
+        'FUTO snapshot rollback is unavailable on Durable Stack. Restore a SQLite backup instead.',
+      );
+    }
+
     const secret = generateMaintenanceSecret();
     await this.systemMetadataRepository.set(SystemMetadataKey.MaintenanceMode, {
       isMaintenanceMode: true,

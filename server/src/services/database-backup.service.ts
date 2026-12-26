@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { debounce } from 'lodash-es';
 import { DateTime } from 'luxon';
+import { randomUUID } from 'node:crypto';
 import path, { basename } from 'node:path';
 import { Duplex, PassThrough, Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -21,6 +22,7 @@ import { ProcessRepository } from 'src/repositories/process.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
 import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
 import { UserRepository } from 'src/repositories/user.repository.js';
+import { registerFunctions } from 'src/sqlite/functions.js';
 import { getConfig } from 'src/utils/config.js';
 import {
   UnsupportedPostgresError,
@@ -31,6 +33,8 @@ import {
 } from 'src/utils/database-backups.js';
 import { ImmichFileResponse } from 'src/utils/file.js';
 import { handlePromiseError } from 'src/utils/misc.js';
+import { SqliteBackups } from 'src/utils/sqlite-backups.js';
+import { clearPendingJobs, sqlitePath } from 'src/utils/sqlite-lifecycle.js';
 
 @Injectable()
 export class DatabaseBackupService {
@@ -53,6 +57,12 @@ export class DatabaseBackupService {
   }
 
   private backupLock = false;
+
+  private get sqlite() {
+    const folder = StorageCore.getBaseFolder(StorageFolder.Backups);
+    this.storageRepository.mkdirSync(folder);
+    return new SqliteBackups(sqlitePath, folder, registerFunctions);
+  }
 
   @OnEvent({ name: 'ConfigInit', workers: [ImmichWorker.Microservices] })
   async onConfigInit({
@@ -227,6 +237,21 @@ export class DatabaseBackupService {
   async createDatabaseBackup(filenamePrefix: string = '', signal?: AbortSignal): Promise<string> {
     this.logger.debug(`Database Backup Started`);
 
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      const timestamp = DateTime.now().toFormat("yyyyLLdd'T'HHmmss");
+      const filename = `${filenamePrefix}immich-db-backup-${timestamp}-v${serverVersion}-${randomUUID()}.sqlite.gz`;
+      const target = path.join(StorageCore.getBaseFolder(StorageFolder.Backups), filename);
+      const staged = `${target}.tmp`;
+      try {
+        await this.sqlite.create(() => this.storageRepository.createWriteStream(staged), signal);
+        await this.storageRepository.rename(staged, target);
+        return target;
+      } catch (error) {
+        await this.storageRepository.unlink(staged);
+        throw error;
+      }
+    }
+
     const { bin, args, databasePassword, databaseVersion, databaseMajorVersion } =
       await this.buildPostgresLaunchArguments('pg_dump');
 
@@ -383,6 +408,19 @@ export class DatabaseBackupService {
 
       const backupFilePath = path.join(StorageCore.getBaseFolder(StorageFolder.Backups), filename);
       await this.storageRepository.stat(backupFilePath); // => check file exists
+
+      if (process.env.IMMICH_MEDIA_BUCKET) {
+        await this.sqlite.restore(
+          this.storageRepository.createPlainReadStream(backupFilePath),
+          () => this.createDatabaseBackup('restore-point-'),
+          async () => {
+            await this.maintenanceHealthRepository.checkApiHealth();
+            clearPendingJobs();
+          },
+          progressCb,
+        );
+        return;
+      }
 
       let isPgClusterDump = false;
       const version = findDatabaseBackupVersion(filename);

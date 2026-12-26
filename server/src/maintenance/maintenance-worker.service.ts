@@ -1,5 +1,5 @@
 import { YuccaService } from '@futo-org/backups-orchestrator-api';
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { parseCookie } from 'cookie';
 import { NextFunction, Request, Response } from 'express';
@@ -85,12 +85,14 @@ export class MaintenanceWorkerService {
 
     await this.logSecret();
 
-    this.moduleRef.get(YuccaService, { strict: false }).setDatabaseHooks({
-      tagName: 'yucca.v1.immichBackupFileName',
-      dump: (signal) => this.databaseBackupService.createDatabaseBackup('', signal),
-      cleanup: () => this.databaseBackupService.cleanupDatabaseBackups(),
-      restore: (fileName) => this.databaseBackupService.restoreDatabaseBackup(basename(fileName)),
-    });
+    if (!process.env.IMMICH_MEDIA_BUCKET) {
+      this.moduleRef.get(YuccaService, { strict: false }).setDatabaseHooks({
+        tagName: 'yucca.v1.immichBackupFileName',
+        dump: (signal) => this.databaseBackupService.createDatabaseBackup('', signal),
+        cleanup: () => this.databaseBackupService.cleanupDatabaseBackups(),
+        restore: (fileName) => this.databaseBackupService.restoreDatabaseBackup(basename(fileName)),
+      });
+    }
 
     if (state.action) {
       void this.runAction(state.action);
@@ -250,6 +252,11 @@ export class MaintenanceWorkerService {
   }
 
   async setAction(action: SetMaintenanceModeDto) {
+    if (process.env.IMMICH_MEDIA_BUCKET && action.action === MaintenanceAction.Rollback) {
+      throw new BadRequestException(
+        'FUTO snapshot rollback is unavailable on Durable Stack. Restore a SQLite backup instead.',
+      );
+    }
     this.setStatus({
       active: true,
       action: action.action,
@@ -306,6 +313,10 @@ export class MaintenanceWorkerService {
         task: 'error',
         error: '' + error,
       });
+    } finally {
+      if (process.env.IMMICH_MEDIA_BUCKET) {
+        this.databaseRepository.releaseSqliteLock(DatabaseLock.MaintenanceOperation);
+      }
     }
   }
 
