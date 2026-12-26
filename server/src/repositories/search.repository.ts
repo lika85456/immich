@@ -523,10 +523,13 @@ export class SearchRepository {
     if (process.env.IMMICH_MEDIA_BUCKET) {
       const size = embeddingSize(embedding);
       const result = await sql`insert into smart_search ("assetId", embedding)
-        select ${assetId}, ${embedding}
-        where ${size} = coalesce((select cast(value as integer) from system_metadata where key = 'ds-clip-dimension'), 512)
+        select id, ${embedding} from asset
+        where id = ${assetId} and ${size} = coalesce((select cast(value as integer) from system_metadata where key = 'ds-clip-dimension'), 512)
         on conflict("assetId") do update set embedding = excluded.embedding`.execute(this.db);
-      if (!result.numAffectedRows) {
+      if (
+        !result.numAffectedRows &&
+        (await this.db.selectFrom('asset').select('id').where('id', '=', assetId).executeTakeFirst())
+      ) {
         throw new Error('Invalid CLIP embedding dimension');
       }
       return;

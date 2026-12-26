@@ -55,6 +55,12 @@ describe('SQLite search', () => {
     await db.destroy();
   });
 
+  it('discards late CLIP results when the asset was removed during inference', async () => {
+    await db.deleteFrom('asset').where('id', '=', 'a').execute();
+    await search.upsert('a', faceVector(1, 0));
+    expect(await search.getEmbedding('a')).toBeUndefined();
+  });
+
   it('orders CLIP results and filters duplicate matches by owner, distance and model dimensions', async () => {
     const metadata = new DatabaseRepository(db, { setContext: vi.fn() } as never, {} as never);
     expect(await metadata.getDimensionSize('smart_search')).toBe(512);
