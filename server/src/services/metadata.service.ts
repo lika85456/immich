@@ -742,8 +742,11 @@ export class MetadataService extends BaseService {
       let isNewMotionAsset = false;
 
       if (!motionAsset) {
+        const motionAssetId = this.cryptoRepository.randomUUID();
+        const originalPath = StorageCore.getAndroidMotionPath(asset, motionAssetId);
+        this.storageCore.ensureFolders(originalPath);
+        await this.storageRepository.createFile(originalPath, video);
         try {
-          const motionAssetId = this.cryptoRepository.randomUUID();
           motionAsset = await this.assetRepository.create({
             id: motionAssetId,
             libraryId: asset.libraryId,
@@ -754,17 +757,14 @@ export class MetadataService extends BaseService {
             checksum,
             checksumAlgorithm: ChecksumAlgorithm.sha1File,
             ownerId: asset.ownerId,
-            originalPath: StorageCore.getAndroidMotionPath(asset, motionAssetId),
+            originalPath,
             originalFileName: `${parse(asset.originalFileName).name}.mp4`,
             visibility: AssetVisibility.Hidden,
           });
 
           isNewMotionAsset = true;
-
-          if (!asset.isExternal) {
-            await this.userRepository.updateUsage(asset.ownerId, video.byteLength);
-          }
         } catch (error) {
+          await this.storageRepository.unlink(originalPath);
           if (!isAssetChecksumConstraint(error)) {
             throw error;
           }
@@ -777,11 +777,23 @@ export class MetadataService extends BaseService {
         }
       }
 
+      let wroteVideo = isNewMotionAsset;
+      if (isNewMotionAsset && !asset.isExternal) {
+        await this.userRepository.updateUsage(asset.ownerId, video.byteLength);
+      }
+
       if (!isNewMotionAsset) {
         this.logger.debugFn(() => {
           const base64Checksum = checksum.toString('base64');
           return `Motion asset with checksum ${base64Checksum} already exists for asset ${asset.id}: ${asset.originalPath}`;
         });
+
+        // write extracted motion video to disk, especially if the encoded-video folder has been deleted
+        if (!(await this.storageRepository.checkFileExists(motionAsset.originalPath))) {
+          this.storageCore.ensureFolders(motionAsset.originalPath);
+          await this.storageRepository.createFile(motionAsset.originalPath, video);
+          wroteVideo = true;
+        }
       }
 
       // Hide the motion photo video asset if it's not already hidden to prepare for linking
@@ -812,11 +824,7 @@ export class MetadataService extends BaseService {
         }
       }
 
-      // write extracted motion video to disk, especially if the encoded-video folder has been deleted
-      const isExistsOnDisk = await this.storageRepository.checkFileExists(motionAsset.originalPath);
-      if (!isExistsOnDisk) {
-        this.storageCore.ensureFolders(motionAsset.originalPath);
-        await this.storageRepository.createFile(motionAsset.originalPath, video);
+      if (wroteVideo) {
         this.logger.log(`Wrote motion photo video to ${motionAsset.originalPath}`);
 
         await this.handleMetadataExtraction({ id: motionAsset.id });

@@ -19,6 +19,7 @@ import {
 } from 'src/enum.js';
 import { ImmichTags } from 'src/repositories/metadata.repository.js';
 import { MetadataService, firstDateTime } from 'src/services/metadata.service.js';
+import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database.js';
 import { AssetFactory } from 'test/factories/asset.factory.js';
 import { PersonGroupFactory } from 'test/factories/person-group.factory.js';
 import { PersonFactory } from 'test/factories/person.factory.js';
@@ -877,7 +878,11 @@ describe(MetadataService.name, () => {
         type: AssetType.Video,
       });
       expect(mocks.user.updateUsage).toHaveBeenCalledWith(asset.ownerId, 512);
-      expect(mocks.storage.createFile).toHaveBeenCalledWith(motionAsset.originalPath, video);
+      expect(mocks.storage.createFile).toHaveBeenCalledExactlyOnceWith(
+        StorageCore.getAndroidMotionPath(asset, motionAsset.id),
+        video,
+      );
+      expect(mocks.storage.createFile).toHaveBeenCalledBefore(mocks.asset.create);
       expect(mocks.asset.update).toHaveBeenCalledWith({
         id: asset.id,
         livePhotoVideoId: motionAsset.id,
@@ -929,7 +934,11 @@ describe(MetadataService.name, () => {
         type: AssetType.Video,
       });
       expect(mocks.user.updateUsage).toHaveBeenCalledWith(asset.ownerId, 512);
-      expect(mocks.storage.createFile).toHaveBeenCalledWith(motionAsset.originalPath, video);
+      expect(mocks.storage.createFile).toHaveBeenCalledExactlyOnceWith(
+        StorageCore.getAndroidMotionPath(asset, motionAsset.id),
+        video,
+      );
+      expect(mocks.storage.createFile).toHaveBeenCalledBefore(mocks.asset.create);
       expect(mocks.asset.update).toHaveBeenCalledWith({
         id: asset.id,
         livePhotoVideoId: motionAsset.id,
@@ -981,7 +990,11 @@ describe(MetadataService.name, () => {
         type: AssetType.Video,
       });
       expect(mocks.user.updateUsage).toHaveBeenCalledWith(asset.ownerId, 512);
-      expect(mocks.storage.createFile).toHaveBeenCalledWith(motionAsset.originalPath, video);
+      expect(mocks.storage.createFile).toHaveBeenCalledExactlyOnceWith(
+        StorageCore.getAndroidMotionPath(asset, motionAsset.id),
+        video,
+      );
+      expect(mocks.storage.createFile).toHaveBeenCalledBefore(mocks.asset.create);
       expect(mocks.asset.update).toHaveBeenCalledWith({
         id: asset.id,
         livePhotoVideoId: motionAsset.id,
@@ -1034,6 +1047,45 @@ describe(MetadataService.name, () => {
         });
       },
     );
+
+    it('should preserve the old motion asset if the new video cannot be persisted', async () => {
+      const asset = AssetFactory.create({ livePhotoVideoId: factory.uuid() });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mockReadTags({ MotionPhoto: 1, MicroVideo: 1, MicroVideoOffset: 1 });
+      mocks.storage.readFile.mockResolvedValue(randomBytes(1));
+      mocks.storage.createFile.mockRejectedValue(new Error('bucket unavailable'));
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      expect(mocks.storage.createFile).toHaveBeenCalledOnce();
+      expect(mocks.asset.create).not.toHaveBeenCalled();
+      expect(mocks.asset.update).not.toHaveBeenCalledWith(
+        expect.objectContaining({ livePhotoVideoId: expect.anything() }),
+      );
+      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
+      expect(mocks.storage.unlink).not.toHaveBeenCalled();
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
+
+    it('should clean up only the losing motion video if a concurrent extraction wins', async () => {
+      const asset = AssetFactory.create();
+      const existing = AssetFactory.create({ type: AssetType.Video, visibility: AssetVisibility.Hidden });
+      const newId = factory.uuid();
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mockReadTags({ MotionPhoto: 1, MicroVideo: 1, MicroVideoOffset: 1 });
+      mocks.crypto.hashSha1.mockReturnValue(randomBytes(20));
+      mocks.crypto.randomUUID.mockReturnValue(newId);
+      mocks.storage.readFile.mockResolvedValue(randomBytes(1));
+      mocks.asset.getByChecksum.mockResolvedValueOnce(undefined).mockResolvedValueOnce(existing);
+      mocks.asset.create.mockRejectedValue({ constraint_name: ASSET_CHECKSUM_CONSTRAINT });
+      mocks.storage.checkFileExists.mockResolvedValue(true);
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      expect(mocks.storage.unlink).toHaveBeenCalledExactlyOnceWith(StorageCore.getAndroidMotionPath(asset, newId));
+      expect(mocks.asset.update).toHaveBeenCalledWith({ id: asset.id, livePhotoVideoId: existing.id });
+      expect(mocks.user.updateUsage).not.toHaveBeenCalled();
+    });
 
     it('should not extract a motion photo video that lies outside the file', async () => {
       const asset = AssetFactory.create();
