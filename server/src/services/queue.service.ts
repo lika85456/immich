@@ -22,6 +22,7 @@ import {
   DatabaseLock,
   ImmichWorker,
   JobName,
+  JobStatus,
   QueueCleanType,
   QueueCommand,
   QueueName,
@@ -86,6 +87,18 @@ export class QueueService extends BaseService {
       this.jobRepository.startWorkers();
     } else if (this.worker === ImmichWorker.Api) {
       this.jobRepository.watchWorkers();
+    }
+  }
+
+  @OnEvent({ name: 'JobError' })
+  onJobError({ job }: ArgOf<'JobError'>) {
+    this.jobRepository.markFailed(job);
+  }
+
+  @OnEvent({ name: 'JobSuccess' })
+  onJobSuccess({ job, response }: ArgOf<'JobSuccess'>) {
+    if (response === JobStatus.Failed) {
+      this.jobRepository.markFailed(job);
     }
   }
 

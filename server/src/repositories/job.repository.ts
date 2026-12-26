@@ -9,6 +9,7 @@ import { ImmichWorker, JobName, JobStatus, MetadataKey, QueueCleanType, QueueJob
 import { ConfigRepository } from 'src/repositories/config.repository.js';
 import { EventRepository } from 'src/repositories/event.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { SqliteJobQueue } from 'src/repositories/sqlite-job-queue.js';
 import type { JobCounts, JobItem, JobOf } from 'src/types.js';
 import { ImmichStartupError, getKeyByValue, getMethodNames } from 'src/utils/misc.js';
 
@@ -23,6 +24,7 @@ const WORKER_WATCH_INTERVAL_MS = 30_000;
 
 @Injectable()
 export class JobRepository {
+  private readonly sqlite?: SqliteJobQueue;
   private workers: Partial<Record<QueueName, Worker>> = {};
   private handlers: Partial<Record<JobName, JobMapItem>> = {};
   private workerWatcher?: ReturnType<typeof setInterval>;
@@ -35,6 +37,9 @@ export class JobRepository {
     private logger: LoggingRepository,
   ) {
     this.logger.setContext(JobRepository.name);
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      this.sqlite = new SqliteJobQueue('/state/jobs.sqlite', (error) => this.logger.error(`Job queue error: ${error}`));
+    }
   }
 
   setup(services: (new (...args: any[]) => unknown)[]) {
@@ -88,6 +93,10 @@ export class JobRepository {
   }
 
   startWorkers() {
+    if (this.sqlite) {
+      return this.sqlite.start((queue, item) => this.eventRepository.emit('JobRun', queue, item));
+    }
+
     const { bull } = this.configRepository.getEnv();
     for (const queueName of Object.values(QueueName)) {
       this.logger.debug(`Starting worker for queue: ${queueName}`);
@@ -100,10 +109,15 @@ export class JobRepository {
   }
 
   watchWorkers() {
+    if (this.sqlite) {
+      return;
+    }
+
     this.workerWatcher ??= setInterval(() => void this.checkWorkers(), WORKER_WATCH_INTERVAL_MS);
   }
 
   teardown() {
+    this.sqlite?.close();
     if (!this.workerWatcher) {
       return;
     }
@@ -144,7 +158,15 @@ export class JobRepository {
     return item.handler(data);
   }
 
+  markFailed(job: JobItem) {
+    this.sqlite?.markFailed(job);
+  }
+
   setConcurrency(queueName: QueueName, concurrency: number) {
+    if (this.sqlite) {
+      return this.sqlite.setConcurrency(queueName, concurrency);
+    }
+
     const worker = this.workers[queueName];
     if (!worker) {
       this.logger.warn(`Unable to set queue concurrency, worker not found: '${queueName}'`);
@@ -155,32 +177,40 @@ export class JobRepository {
   }
 
   async isActive(name: QueueName): Promise<boolean> {
+    if (this.sqlite) {
+      return this.sqlite.isActive(name);
+    }
+
     const queue = this.getQueue(name);
     const count = await queue.getActiveCount();
     return count > 0;
   }
 
   async isPaused(name: QueueName): Promise<boolean> {
-    return this.getQueue(name).isPaused();
+    return this.sqlite ? this.sqlite.isPaused(name) : this.getQueue(name).isPaused();
   }
 
-  pause(name: QueueName) {
-    return this.getQueue(name).pause();
+  async pause(name: QueueName) {
+    return this.sqlite ? this.sqlite.pause(name) : this.getQueue(name).pause();
   }
 
-  resume(name: QueueName) {
-    return this.getQueue(name).resume();
+  async resume(name: QueueName) {
+    return this.sqlite ? this.sqlite.resume(name) : this.getQueue(name).resume();
   }
 
-  empty(name: QueueName) {
-    return this.getQueue(name).drain();
+  async empty(name: QueueName) {
+    return this.sqlite ? this.sqlite.empty(name) : this.getQueue(name).drain();
   }
 
-  clear(name: QueueName, type: QueueCleanType) {
-    return this.getQueue(name).clean(0, 1000, type);
+  async clear(name: QueueName, type: QueueCleanType) {
+    return this.sqlite ? this.sqlite.clear(name) : this.getQueue(name).clean(0, 1000, type);
   }
 
-  getJobCounts(name: QueueName): Promise<JobCounts> {
+  async getJobCounts(name: QueueName): Promise<JobCounts> {
+    if (this.sqlite) {
+      return this.sqlite.counts(name);
+    }
+
     return this.getQueue(name).getJobCounts(
       'active',
       'completed',
@@ -197,6 +227,12 @@ export class JobRepository {
   async queueAll(items: JobItem[]): Promise<void> {
     if (items.length === 0) {
       return;
+    }
+
+    if (this.sqlite) {
+      return this.sqlite.add(
+        items.map((item) => ({ queue: this.getQueueName(item.name), item, options: this.getJobOptions(item) })),
+      );
     }
 
     const promises = [];
@@ -251,6 +287,10 @@ export class JobRepository {
       items.add(QueueJobStatus.Waiting);
     }
 
+    if (this.sqlite) {
+      return this.sqlite.search(name, items);
+    }
+
     const jobs = await this.getQueue(name).getJobs([...items] as JobType[], 0, 1000);
     return jobs.map((job) => {
       const { id, name, timestamp, data } = job;
@@ -294,6 +334,10 @@ export class JobRepository {
   /** @deprecated */
   // todo: remove this when asset notifications no longer need it.
   public async removeJob(name: JobName, jobID: string): Promise<void> {
+    if (this.sqlite) {
+      return this.sqlite.remove(this.getQueueName(name), jobID);
+    }
+
     const existingJob = await this.getQueue(this.getQueueName(name)).getJob(jobID);
     if (existingJob) {
       await existingJob.remove();

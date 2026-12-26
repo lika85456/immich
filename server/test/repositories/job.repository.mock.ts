@@ -9,6 +9,7 @@ export const newJobRepositoryMock = (): Mocked<RepositoryInterface<JobRepository
     watchWorkers: vitest.fn(),
     teardown: vitest.fn(),
     run: vitest.fn(),
+    markFailed: vitest.fn(),
     setConcurrency: vitest.fn(),
     empty: vitest.fn(),
     pause: vitest.fn(),

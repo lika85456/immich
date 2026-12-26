@@ -39,12 +39,15 @@ import { WebsocketRepository } from 'src/repositories/websocket.repository.js';
 import { AuthService } from 'src/services/auth.service.js';
 import { CliService } from 'src/services/cli.service.js';
 import { DatabaseBackupService } from 'src/services/database-backup.service.js';
-import { services } from 'src/services/index.js';
+import { FutoBackupsService } from 'src/services/futo-backups.service.js';
+import { services as allServices } from 'src/services/index.js';
 import { QueueService } from 'src/services/queue.service.js';
 import { getKyselyConfig } from 'src/utils/database.js';
 import { configureUserAgent } from 'src/utils/fetch.js';
 import { detectMediaLocation, getBackupsStatePath } from 'src/utils/storage.js';
 
+const durable = !!process.env.IMMICH_MEDIA_BUCKET;
+const services = durable ? allServices.filter((service) => service !== FutoBackupsService) : allServices;
 const common = [...repositories, ...services, GlobalExceptionFilter];
 
 const commonMiddleware = [
@@ -74,7 +77,9 @@ const commonImports = [
   OpenTelemetryModule.forRoot(otel),
 ];
 
-const bullImports = [BullModule.forRoot(bull.config), BullModule.registerQueue(...bull.queues)];
+const bullImports = durable ? [] : [BullModule.forRoot(bull.config), BullModule.registerQueue(...bull.queues)];
+const futoImports = (options: Parameters<typeof OrchestrationApiModule.forRootAsync>[0]) =>
+  durable ? [] : [OrchestrationApiModule.forRootAsync(options)];
 
 // eslint-disable-next-line unicorn/no-top-level-side-effects
 configureUserAgent();
@@ -120,7 +125,7 @@ export class BaseModule implements OnModuleInit, OnModuleDestroy {
     ...bullImports,
     ...commonImports,
     ScheduleModule.forRoot(),
-    OrchestrationApiModule.forRootAsync({
+    ...futoImports({
       imports: [forwardRef(() => ApiModule)],
       inject: [AuthService],
       useFactory: (authService: AuthService) => ({
@@ -148,7 +153,7 @@ export class ApiModule extends BaseModule {}
 @Module({
   imports: [
     ...commonImports,
-    OrchestrationApiModule.forRootAsync({
+    ...futoImports({
       imports: [forwardRef(() => MaintenanceModule)],
       inject: [MaintenanceWorkerService],
       useFactory: (maintenanceWorkerService: MaintenanceWorkerService) => ({
