@@ -2992,6 +2992,7 @@ export type ServerStorageResponseDto = {
     diskUse: string;
     /** Used disk space in bytes */
     diskUseRaw: number;
+    storageBackend?: "s3";
 };
 export type ServerVersionResponseDto = {
     /** Highest feature level supported by the server, which increments independently of the release version */

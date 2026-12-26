@@ -16,6 +16,18 @@ describe(ServerService.name, () => {
   });
 
   describe('getStorage', () => {
+    it('identifies S3 separately from the staging volume without disclosing its binding', async () => {
+      vi.stubEnv('IMMICH_MEDIA_BUCKET', 'http://private-bucket');
+      try {
+        mocks.storage.checkDiskUsage.mockResolvedValue({ free: 200, available: 300, total: 500 });
+        const info = await sut.getStorage();
+        expect(info).toMatchObject({ storageBackend: 's3', diskSizeRaw: 500 });
+        expect(JSON.stringify(info)).not.toContain('private-bucket');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('should return the disk space as B', async () => {
       mocks.storage.checkDiskUsage.mockResolvedValue({ free: 200, available: 300, total: 500 });
 

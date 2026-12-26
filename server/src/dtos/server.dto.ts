@@ -55,6 +55,7 @@ const ServerStorageResponseSchema = z
     diskUseRaw: z.int().describe('Used disk space in bytes'),
     diskAvailableRaw: z.int().describe('Available disk space in bytes'),
     diskUsagePercentage: z.number().meta({ format: 'double' }).describe('Disk usage percentage (0-100)'),
+    storageBackend: z.enum(['s3']).optional(),
   })
   .meta({ id: 'ServerStorageResponseDto' });
 

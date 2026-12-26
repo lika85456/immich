@@ -71,6 +71,9 @@ export class ServerService extends BaseService {
     const usagePercentage = (((diskInfo.total - diskInfo.free) / diskInfo.total) * 100).toFixed(2);
 
     const serverInfo = new ServerStorageResponseDto();
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      serverInfo.storageBackend = 's3';
+    }
     serverInfo.diskAvailable = asHumanReadable(diskInfo.available);
     serverInfo.diskSize = asHumanReadable(diskInfo.total);
     serverInfo.diskUse = asHumanReadable(diskInfo.total - diskInfo.free);
