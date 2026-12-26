@@ -14,6 +14,7 @@ import { AssetRepository } from 'src/repositories/asset.repository.js';
 import { ConfigRepository } from 'src/repositories/config.repository.js';
 import { CryptoRepository } from 'src/repositories/crypto.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { MoveRepository } from 'src/repositories/move.repository.js';
 import { PersonRepository } from 'src/repositories/person.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
@@ -238,6 +239,17 @@ export class StorageCore {
       return;
     }
 
+    if (move.oldPath !== newPath && mediaBucket?.manages(move.oldPath) && mediaBucket.manages(newPath)) {
+      await mediaBucket.move(move.oldPath, newPath, async () => {
+        if (assetInfo && !(await this.verifyNewPathContentsMatchesExpected(move.oldPath, newPath, assetInfo))) {
+          throw new Error('Media bucket asset verification failed');
+        }
+        await this.savePath(pathType, entityId, newPath, ownerId);
+      });
+      await this.moveRepository.delete(move.id);
+      return;
+    }
+
     if (move.oldPath !== newPath) {
       try {
         this.logger.debug(`Attempting to rename file: ${move.oldPath} => ${newPath}`);
@@ -278,9 +290,12 @@ export class StorageCore {
     newPath: string,
     assetInfo?: { sizeInBytes: number; checksum: Buffer },
   ) {
-    const oldStat = await this.storageRepository.stat(oldPath);
+    const oldStat = mediaBucket?.manages(oldPath) ? undefined : await this.storageRepository.stat(oldPath);
     const newStat = await this.storageRepository.stat(newPath);
-    const oldPathSize = assetInfo ? assetInfo.sizeInBytes : oldStat.size;
+    const oldPathSize = assetInfo?.sizeInBytes ?? oldStat?.size;
+    if (oldPathSize === undefined) {
+      return true;
+    }
     const newPathSize = newStat.size;
     this.logger.debug(`File size check: ${newPathSize} === ${oldPathSize}`);
     if (newPathSize !== oldPathSize) {
@@ -310,7 +325,9 @@ export class StorageCore {
   }
 
   ensureFolders(input: string) {
-    this.storageRepository.mkdirSync(dirname(input));
+    if (!mediaBucket?.manages(input)) {
+      this.storageRepository.mkdirSync(dirname(input));
+    }
   }
 
   removeEmptyDirs(folder: StorageFolder) {

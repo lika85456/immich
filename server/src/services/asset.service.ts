@@ -37,6 +37,7 @@ import {
   Permission,
   QueueName,
 } from 'src/enum.js';
+import { mediaBucket } from 'src/repositories/media-bucket.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobItem, JobOf } from 'src/types.js';
 import { requireElevatedPermission } from 'src/utils/access.js';
@@ -263,16 +264,20 @@ export class AssetService extends BaseService {
     }
 
     const { sidecarFile: targetFile } = getAssetFiles(targetAsset.files ?? []);
-    if (targetFile?.path) {
+    const path = `${targetAsset.originalPath}.xmp`;
+    const managed = mediaBucket?.manages(path);
+    if (targetFile?.path && !managed) {
       await this.storageRepository.unlink(targetFile.path);
     }
-
-    await this.storageRepository.copyFile(sourceFile.path, `${targetAsset.originalPath}.xmp`);
+    await this.storageRepository.copyFile(sourceFile.path, path);
     await this.assetRepository.upsertFile({
       assetId: targetAsset.id,
-      path: `${targetAsset.originalPath}.xmp`,
+      path,
       type: AssetFileType.Sidecar,
     });
+    if (managed && targetFile?.path && targetFile.path !== path && targetFile.path !== sourceFile.path) {
+      await this.storageRepository.unlink(targetFile.path);
+    }
     await this.jobRepository.queue({ name: JobName.AssetExtractMetadata, data: { id: targetAsset.id } });
   }
 

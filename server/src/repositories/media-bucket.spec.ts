@@ -54,6 +54,9 @@ describe(MediaBucket.name, () => {
           if (key.endsWith('/fail')) {
             return res.writeHead(503).end();
           }
+          if (req.headers['if-match'] && req.headers['if-match'] !== object?.etag) {
+            return res.writeHead(412).end();
+          }
           if (object && req.headers['if-none-match'] === '*') {
             return res.writeHead(412).end();
           }
@@ -254,7 +257,9 @@ describe(MediaBucket.name, () => {
     expect(await bucket.stat(source)).toMatchObject({ size: data.length, mtime });
     const downloaded = await buffer(bucket.stream(source));
     expect(downloaded.equals(data)).toBe(true);
-    await expect(bucket.put(source, Buffer.of(0), mtime, true)).rejects.toMatchObject({ code: 'EEXIST' });
+    await expect(bucket.put(source, Buffer.of(0), mtime, { ifNoneMatch: '*' })).rejects.toMatchObject({
+      code: 'EEXIST',
+    });
     await bucket.delete(source);
     expect(await bucket.exists(source)).toBe(false);
     await expect(bucket.stat(source)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -290,6 +295,43 @@ describe(MediaBucket.name, () => {
     expect(await readFile(b!.path, 'utf8')).toBe('first!');
     await bucket.delete(source);
     await expect(bucket.acquire(source)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains the original until the database accepts a verified copy', async () => {
+    const target = join(root, 'library', 'moved.jpg');
+    await bucket.put(source, Buffer.from('original'));
+    await expect(
+      bucket.move(source, target, async () => {
+        expect(await bucket.exists(source)).toBe(true);
+        expect(await bucket.exists(target)).toBe(true);
+        throw new Error('Database unavailable');
+      }),
+    ).rejects.toThrow('Database unavailable');
+    expect(await bucket.exists(source)).toBe(true);
+    await bucket.move(source, target, async () => {
+      expect(await buffer(bucket.stream(target))).toEqual(Buffer.from('original'));
+    });
+    expect(await bucket.exists(source)).toBe(false);
+  });
+
+  it('serializes competing edits and refuses to overwrite a newer sidecar from another process', async () => {
+    const path = source + '.xmp';
+    await Promise.all([
+      bucket.write(path, (temp) => appendFile(temp, 'one'), true),
+      bucket.write(path, (temp) => appendFile(temp, 'two'), true),
+    ]);
+    expect(await buffer(bucket.stream(path))).toEqual(Buffer.from('onetwo'));
+    await expect(
+      bucket.write(
+        path,
+        async (temp) => {
+          await appendFile(temp, 'stale');
+          await bucket.put(path, Buffer.from('newer'));
+        },
+        true,
+      ),
+    ).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(await buffer(bucket.stream(path))).toEqual(Buffer.from('newer'));
   });
 
   it('copies encoded objects, paginates ordered prefixes and rejects unsafe keys', async () => {

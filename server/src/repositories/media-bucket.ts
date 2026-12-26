@@ -1,9 +1,12 @@
+import AsyncLock from 'async-lock';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, openAsBlob, type Stats } from 'node:fs';
 import { copyFile, mkdir, rm, utimes } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+
+type WriteCondition = { ifMatch: string } | { ifNoneMatch: '*' };
 
 type CacheEntry = { path: string; size: number; ready: Promise<void>; readers: number };
 
@@ -27,6 +30,7 @@ const timestamp = (headers: Headers) =>
 export class MediaBucket {
   private bucket?: Promise<string>;
   private cache = new Map<string, CacheEntry>();
+  private writes = new AsyncLock();
   private bytes = 0;
   private scratch: string;
 
@@ -126,10 +130,14 @@ export class MediaBucket {
     return response.ok;
   }
 
-  async put(path: string, body: Blob | Buffer, mtime = new Date(), exclusive = false) {
+  async put(path: string, body: Blob | Buffer, mtime = new Date(), condition?: WriteCondition) {
     const headers = new Headers({ 'x-amz-meta-mtime': mtime.toISOString() });
-    if (exclusive) {
-      headers.set('if-none-match', '*');
+    if (condition) {
+      if ('ifMatch' in condition) {
+        headers.set('if-match', condition.ifMatch);
+      } else {
+        headers.set('if-none-match', condition.ifNoneMatch);
+      }
     }
     const response = await this.request(await this.url(path), {
       method: 'PUT',
@@ -155,7 +163,34 @@ export class MediaBucket {
     }
   }
 
+  async move(source: string, target: string, commit?: () => Promise<unknown>) {
+    if (source === target) {
+      return;
+    }
+    await this.writes.acquire([source, target].sort(), async () => {
+      await this.copy(source, target);
+      const [before, after] = await Promise.all([
+        this.get(source, { method: 'HEAD' }),
+        this.get(target, { method: 'HEAD' }),
+      ]);
+      const etag = before.headers.get('etag');
+      if (
+        !etag ||
+        etag !== after.headers.get('etag') ||
+        before.headers.get('content-length') !== after.headers.get('content-length')
+      ) {
+        throw new Error('Media bucket copy verification failed');
+      }
+      await commit?.();
+      await this.deleteObject(source);
+    });
+  }
+
   async delete(path: string) {
+    await this.writes.acquire(path, () => this.deleteObject(path));
+  }
+
+  private async deleteObject(path: string) {
     const response = await this.get(path, { method: 'DELETE' }, [404]);
     await response.body?.cancel();
   }
@@ -257,6 +292,7 @@ export class MediaBucket {
     }
     return {
       path: entry.path,
+      etag,
       [Symbol.asyncDispose]: async () => {
         entry.readers--;
         await this.trim();
@@ -265,17 +301,25 @@ export class MediaBucket {
   }
 
   async write(path: string, produce: (target: string) => Promise<unknown>, update = false) {
-    const target = this.temporary(path);
-    try {
-      if (update && (await this.exists(path))) {
-        await using original = await this.acquire(path);
-        await copyFile(original!.path, target);
+    await this.writes.acquire(path, async () => {
+      const target = this.temporary(path);
+      try {
+        let condition: WriteCondition | undefined;
+        if (update) {
+          if (await this.exists(path)) {
+            await using original = await this.acquire(path);
+            await copyFile(original!.path, target);
+            condition = { ifMatch: original!.etag };
+          } else {
+            condition = { ifNoneMatch: '*' };
+          }
+        }
+        await produce(target);
+        await this.put(path, await openAsBlob(target), new Date(), condition);
+      } finally {
+        await rm(target, { force: true });
       }
-      await produce(target);
-      await this.put(path, await openAsBlob(target));
-    } finally {
-      await rm(target, { force: true });
-    }
+    });
   }
 }
 

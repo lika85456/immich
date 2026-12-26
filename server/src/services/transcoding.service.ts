@@ -236,37 +236,54 @@ export class TranscodingService extends BaseService {
       await this.failSession(session, `Failed to start transcode: ${error?.message ?? 'unknown error'}`);
       return;
     }
-    const source = await mediaBucket?.acquire(asset.originalPath);
-    if (session.variantIndex !== variantIndex || session.startSegment !== startSegment) {
-      await source?.[Symbol.asyncDispose]();
+    let source;
+    let process: ChildProcess | undefined;
+    try {
+      source = await mediaBucket?.acquire(asset.originalPath);
+      if (
+        this.sessions.get(session.id) !== session ||
+        session.variantIndex !== variantIndex ||
+        session.startSegment !== startSegment
+      ) {
+        return;
+      }
+      const args = config.getHlsCommand(
+        {
+          initFilename: 'init.mp4',
+          inputPath: source?.path ?? asset.originalPath,
+          packetCount: asset.packets.packetCount,
+          playlistFilename: join(variantDir, 'playlist.m3u8'),
+          seekSeconds,
+          segmentDuration: HLS_SEGMENT_DURATION,
+          segmentFilename: join(variantDir, 'seg_%d.m4s'),
+          startSegment,
+          target: TranscodeTarget.All,
+          timeBase: asset.videoStream.timeBase,
+          totalDuration: asset.packets.totalDuration,
+        },
+        asset.videoStream,
+        asset.audioStream ?? undefined,
+      );
+      this.logger.log(
+        `Starting HLS transcode for asset ${session.assetId} variant ${variantIndex} with command: ffmpeg ${args.join(' ')}`,
+      );
+      process = this.processRepository.spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      if (source) {
+        const file = source;
+        process.once('close', () => void file[Symbol.asyncDispose]().catch((error) => this.logger.error(error)));
+      }
+      this.attachProcessHandlers(process, session, variantIndex);
+      return process;
+    } catch (error) {
+      process?.kill('SIGKILL');
+      this.logger.error(`Could not start HLS for ${session.assetId}: ${error}`);
+      await this.failSession(session, 'Failed to start transcode');
       return;
+    } finally {
+      if (!process) {
+        await source?.[Symbol.asyncDispose]();
+      }
     }
-    const args = config.getHlsCommand(
-      {
-        initFilename: 'init.mp4',
-        inputPath: source?.path ?? asset.originalPath,
-        packetCount: asset.packets.packetCount,
-        playlistFilename: join(variantDir, 'playlist.m3u8'),
-        seekSeconds,
-        segmentDuration: HLS_SEGMENT_DURATION,
-        segmentFilename: join(variantDir, 'seg_%d.m4s'),
-        startSegment,
-        target: TranscodeTarget.All,
-        timeBase: asset.videoStream.timeBase,
-        totalDuration: asset.packets.totalDuration,
-      },
-      asset.videoStream,
-      asset.audioStream ?? undefined,
-    );
-    this.logger.log(
-      `Starting HLS transcode for asset ${session.assetId} variant ${variantIndex} with command: ffmpeg ${args.join(' ')}`,
-    );
-    const process = this.processRepository.spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    if (source) {
-      process.once('close', () => void source[Symbol.asyncDispose]().catch((error) => this.logger.error(error)));
-    }
-    this.attachProcessHandlers(process, session, variantIndex);
-    return process;
   }
 
   private failSession(session: Session, error: string) {

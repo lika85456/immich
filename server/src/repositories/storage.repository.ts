@@ -96,7 +96,7 @@ export class StorageRepository {
 
   createFile(filepath: string, buffer: Buffer) {
     if (mediaBucket?.manages(filepath)) {
-      return mediaBucket.put(filepath, buffer, new Date(), true);
+      return mediaBucket.put(filepath, buffer, new Date(), { ifNoneMatch: '*' });
     }
     return fs.writeFile(filepath, buffer, { flag: 'wx' });
   }
@@ -124,11 +124,7 @@ export class StorageRepository {
       if (!mediaBucket.manages(source)) {
         return mediaBucket.publish(target, source);
       }
-      if (source !== target) {
-        await mediaBucket.copy(source, target);
-        await mediaBucket.delete(source);
-      }
-      return;
+      return mediaBucket.move(source, target);
     }
     return fs.rename(source, target);
   }
