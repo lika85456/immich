@@ -365,6 +365,57 @@ describe(AssetMediaService.name, () => {
       );
     });
 
+    it('removes incomplete database rows before scheduling file deletion', async () => {
+      mocks.asset.create.mockResolvedValue(assetEntity);
+      mocks.asset.upsertExif.mockRejectedValue(new Error('metadata unavailable'));
+
+      await expect(sut.uploadAsset(authStub.user1, createDto, fileStub.photo, fileStub.photoSidecar)).rejects.toThrow(
+        'metadata unavailable',
+      );
+      expect(mocks.asset.remove).toHaveBeenCalledWith({ id: assetEntity.id });
+      expect(mocks.asset.remove).toHaveBeenCalledBefore(mocks.job.queue);
+      expect(mocks.job.queue).toHaveBeenCalledExactlyOnceWith({
+        name: JobName.FileDelete,
+        data: { files: [fileStub.photo.originalPath, fileStub.photoSidecar.originalPath] },
+      });
+    });
+
+    it('preserves both files if rollback fails', async () => {
+      mocks.asset.create.mockResolvedValue(assetEntity);
+      mocks.asset.upsertExif.mockRejectedValue(new Error('metadata unavailable'));
+      mocks.asset.remove.mockRejectedValue(new Error('rollback failed'));
+
+      await expect(sut.uploadAsset(authStub.user1, createDto, fileStub.photo, fileStub.photoSidecar)).rejects.toThrow(
+        'rollback failed',
+      );
+      expect(mocks.job.queue).not.toHaveBeenCalled();
+    });
+
+    it.each(['metadata job', 'shared link', 'event'])(
+      'keeps the committed original after a failed %s',
+      async (step) => {
+        const auth = AuthFactory.from(authStub.user1.user).sharedLink({ allowUpload: true }).build();
+        const error = new Error(step);
+        mocks.asset.create.mockResolvedValue(assetEntity);
+        mocks.sharedLink.addAssets.mockResolvedValue([]);
+        if (step === 'metadata job') {
+          mocks.job.queue.mockRejectedValueOnce(error);
+        } else if (step === 'shared link') {
+          mocks.sharedLink.addAssets.mockRejectedValueOnce(error);
+        } else {
+          mocks.event.emit.mockRejectedValueOnce(error);
+        }
+
+        await expect(sut.uploadAsset(auth, createDto, fileStub.photo, fileStub.photoSidecar)).rejects.toBe(error);
+        expect(mocks.asset.remove).not.toHaveBeenCalled();
+        expect(mocks.event.emit).toHaveBeenCalledWith('AssetCreate', { asset: assetEntity, file: fileStub.photo });
+        expect(mocks.job.queue).toHaveBeenCalledExactlyOnceWith({
+          name: JobName.AssetExtractMetadata,
+          data: { id: assetEntity.id, source: 'upload' },
+        });
+      },
+    );
+
     it('should handle a duplicate', async () => {
       const file = {
         uuid: 'random-uuid',

@@ -211,17 +211,12 @@ export class AssetMediaService extends BaseService {
         exif: { assetId: asset.id, fileSizeInByte: file.size },
         lockedPropertiesBehavior: 'override',
       });
-
-      await this.jobRepository.queue({ name: JobName.AssetExtractMetadata, data: { id: asset.id, source: 'upload' } });
-
-      if (auth.sharedLink) {
-        await this.addToSharedLink(auth.sharedLink, asset.id);
+    } catch (error: any) {
+      // clean up the asset row if one was created
+      if (asset) {
+        await this.assetRepository.remove({ id: asset.id });
       }
 
-      await this.eventRepository.emit('AssetCreate', { asset, file });
-
-      return { id: asset.id, status: AssetMediaStatus.CREATED };
-    } catch (error: any) {
       // clean up files
       await this.jobRepository.queue({
         name: JobName.FileDelete,
@@ -229,7 +224,7 @@ export class AssetMediaService extends BaseService {
       });
 
       // handle duplicates with a success response
-      if (isAssetChecksumConstraint(error)) {
+      if (!asset && isAssetChecksumConstraint(error)) {
         const duplicateId = await this.assetRepository.getUploadAssetIdByChecksum(auth.user.id, file.checksum);
         if (!duplicateId) {
           this.logger.error(`Error locating duplicate for checksum constraint`);
@@ -244,14 +239,20 @@ export class AssetMediaService extends BaseService {
         return { status: AssetMediaStatus.DUPLICATE, id: duplicateId };
       }
 
-      // clean up the asset row if one was created
-      if (asset) {
-        await this.assetRepository.remove({ id: asset.id });
-      }
-
       this.logger.error(`Error uploading file ${error}`, error?.stack);
       throw error;
     }
+
+    try {
+      await this.jobRepository.queue({ name: JobName.AssetExtractMetadata, data: { id: asset.id, source: 'upload' } });
+      if (auth.sharedLink) {
+        await this.addToSharedLink(auth.sharedLink, asset.id);
+      }
+    } finally {
+      await this.eventRepository.emit('AssetCreate', { asset, file });
+    }
+
+    return { id: asset.id, status: AssetMediaStatus.CREATED };
   }
 
   async downloadOriginal(auth: AuthDto, id: string, dto: AssetDownloadOriginalDto): Promise<ImmichFileResponse> {
