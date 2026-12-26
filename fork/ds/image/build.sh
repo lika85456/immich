@@ -1,8 +1,8 @@
 #!/bin/bash
 set -Eeuo pipefail
 
-if [[ $# != 4 ]]; then
-  echo "Usage: $0 base-oci-dir output-oci-dir server/dist web/build" >&2
+if [[ $# != 4 && $# != 5 ]]; then
+  echo "Usage: $0 base-oci-dir output-oci-dir server/dist web/build [packages/cli/dist]" >&2
   exit 2
 fi
 
@@ -55,6 +55,12 @@ mkdir -p "$tmp/root/usr/local/bin" "$tmp/root/usr/src/app/server/dist"
 cp "$(dirname "$0")/start.sh" "$tmp/root/usr/local/bin/immich-ds"
 cp -a "$server/." "$tmp/root/usr/src/app/server/dist/"
 touch "$tmp/root/usr/src/app/server/dist/.wh..wh..opq"
+if [[ $# == 5 ]]; then
+  [[ -f "$5/index.js" ]]
+  mkdir -p "$tmp/root/usr/src/app/cli/dist"
+  cp -a "$5/." "$tmp/root/usr/src/app/cli/dist/"
+  touch "$tmp/root/usr/src/app/cli/dist/.wh..wh..opq"
+fi
 add_layer
 mkdir -p "$tmp/root/build/www"
 cp -a "$web/." "$tmp/root/build/www/"
