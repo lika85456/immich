@@ -143,11 +143,55 @@ class AlbumAccess {
 class AssetAccess {
   constructor(private db: Kysely<DB>) {}
 
+  private async checkSqliteAccess(assetIds: Set<string>, scope: { userId: string } | { sharedLinkId: string }) {
+    const targets = sql<string>`(select value from json_each(${JSON.stringify([...assetIds])}))`;
+    const membership = this.db
+      .selectFrom('album_asset')
+      .innerJoin('album', 'album.id', 'album_asset.albumId')
+      .where('album.deletedAt', 'is', null)
+      .select('album_asset.assetId');
+    const allowed =
+      'userId' in scope
+        ? membership
+            .innerJoin('album_user', 'album_user.albumId', 'album.id')
+            .innerJoin('user', 'user.id', 'album_user.userId')
+            .where('user.id', '=', scope.userId)
+            .where('user.deletedAt', 'is', null)
+        : membership
+            .innerJoin('shared_link', 'shared_link.albumId', 'album.id')
+            .where('shared_link.id', '=', scope.sharedLinkId)
+            .unionAll(
+              this.db.selectFrom('shared_link_asset').select('assetId').where('sharedLinkId', '=', scope.sharedLinkId),
+            );
+
+    const rows = await this.db
+      .selectFrom('asset')
+      .select(['id', 'livePhotoVideoId'])
+      .where('id', 'in', allowed)
+      .where('deletedAt', 'is', null)
+      .where((eb) => eb.or([eb('id', 'in', targets), eb('livePhotoVideoId', 'in', targets)]))
+      .execute();
+    const result = new Set<string>();
+    for (const { id, livePhotoVideoId } of rows) {
+      if (assetIds.has(id)) {
+        result.add(id);
+      }
+      if (livePhotoVideoId && assetIds.has(livePhotoVideoId)) {
+        result.add(livePhotoVideoId);
+      }
+    }
+    return result;
+  }
+
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID_SET] })
   @ChunkedSet({ paramIndex: 1 })
   async checkAlbumAccess(userId: string, assetIds: Set<string>) {
     if (assetIds.size === 0) {
       return new Set<string>();
+    }
+
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.checkSqliteAccess(assetIds, { userId });
     }
 
     return this.db
@@ -233,6 +277,10 @@ class AssetAccess {
   async checkSharedLinkAccess(sharedLinkId: string, assetIds: Set<string>) {
     if (assetIds.size === 0) {
       return new Set<string>();
+    }
+
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.checkSqliteAccess(assetIds, { sharedLinkId });
     }
 
     return this.db
@@ -569,11 +617,17 @@ class PersonAccess {
 
     return this.db
       .selectFrom(
-        sql<{ personGroupId: string; ownerId: string }>`(
+        (process.env.IMMICH_MEDIA_BUCKET
+          ? sql<PersonId>`(
+              select value ->> 'personGroupId' as "personGroupId", value ->> 'ownerId' as "ownerId"
+              from json_each(${JSON.stringify([...personIds])})
+            )`
+          : sql<PersonId>`(
       select
         unnest(${personGroupIds}::uuid[]) as "personGroupId",
         unnest(${ownerIds}::uuid[]) as "ownerId"
-    )`.as('people'),
+    )`
+        ).as('people'),
       )
       .select(['personGroupId', 'ownerId'])
       .where((eb) =>

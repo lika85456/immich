@@ -19,6 +19,11 @@ import { MemoryTable } from 'src/schema/tables/memory.table.js';
 import type { IBulkAsset } from 'src/types.js';
 import { asLocalTime } from 'src/utils/date.js';
 
+const localDate = () =>
+  process.env.IMMICH_MEDIA_BUCKET
+    ? sql`date(asset."localDateTime")`
+    : sql`(asset."localDateTime" at time zone 'UTC')::date`;
+
 const asMakeDate = (eb: ExpressionBuilder<DB, 'asset'>, { year, month, day }: YearMonthDay) =>
   eb.fn('make_date', [sql`${year}::int`, sql`${month}::int`, sql`${day}::int`]);
 
@@ -27,12 +32,21 @@ export class MemoryRepository implements IBulkAsset {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   async cleanup() {
-    await this.db
-      .deleteFrom('memory_asset')
-      .using('asset')
-      .whereRef('memory_asset.assetId', '=', 'asset.id')
-      .where('asset.visibility', '!=', AssetVisibility.Timeline)
-      .execute();
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await this.db
+        .deleteFrom('memory_asset')
+        .where('assetId', 'in', (eb) =>
+          eb.selectFrom('asset').select('id').where('visibility', '!=', AssetVisibility.Timeline),
+        )
+        .execute();
+    } else {
+      await this.db
+        .deleteFrom('memory_asset')
+        .using('asset')
+        .whereRef('memory_asset.assetId', '=', 'asset.id')
+        .where('asset.visibility', '!=', AssetVisibility.Timeline)
+        .execute();
+    }
 
     return this.db
       .deleteFrom('memory')
@@ -162,8 +176,8 @@ export class MemoryRepository implements IBulkAsset {
     const rows = await this.personAssets(ownerId, personGroupId)
       .where(sql`date_part('month', (asset."localDateTime" at time zone 'UTC')::date)::int`, '=', birthDate.month)
       .where(sql`date_part('day', (asset."localDateTime" at time zone 'UTC')::date)::int`, '=', birthDate.day)
-      .where((eb) => eb(sql`(asset."localDateTime" at time zone 'UTC')::date`, '>=', asMakeDate(eb, birthDate)))
-      .where((eb) => eb(sql`(asset."localDateTime" at time zone 'UTC')::date`, '<', asMakeDate(eb, until)))
+      .where((eb) => eb(localDate(), '>=', asMakeDate(eb, birthDate)))
+      .where((eb) => eb(localDate(), '<', asMakeDate(eb, until)))
       .select(sql<number>`date_part('year', (asset."localDateTime" at time zone 'UTC')::date)::int`.as('year'))
       .distinct()
       .orderBy(sql`year`, 'desc')
@@ -176,7 +190,7 @@ export class MemoryRepository implements IBulkAsset {
   getPersonAssetsByDate(ownerId: string, personGroupId: string, date: YearMonthDay, limit: number) {
     return this.personAssets(ownerId, personGroupId)
       .select(['asset.id'])
-      .where((eb) => eb(sql`(asset."localDateTime" at time zone 'UTC')::date`, '=', asMakeDate(eb, date)))
+      .where((eb) => eb(localDate(), '=', asMakeDate(eb, date)))
       .orderBy('asset.localDateTime', 'desc')
       .limit(limit)
       .execute();
@@ -192,8 +206,7 @@ export class MemoryRepository implements IBulkAsset {
       const { id } = await tx.insertInto('memory').values(memory).returning('id').executeTakeFirstOrThrow();
 
       if (assetIds.size > 0) {
-        const values = [...assetIds].map((assetId) => ({ memoriesId: id, assetId }));
-        await tx.insertInto('memory_asset').values(values).execute();
+        await this.insertAssets(tx, id, [...assetIds]);
       }
 
       return id;
@@ -236,10 +249,17 @@ export class MemoryRepository implements IBulkAsset {
       return;
     }
 
-    await this.db
-      .insertInto('memory_asset')
-      .values(assetIds.map((assetId) => ({ memoriesId: id, assetId })))
-      .execute();
+    await this.insertAssets(this.db, id, assetIds);
+  }
+
+  private insertAssets(db: Kysely<DB>, id: string, assetIds: string[]) {
+    const insert = db.insertInto('memory_asset');
+    return process.env.IMMICH_MEDIA_BUCKET
+      ? insert
+          .columns(['memoriesId', 'assetId'])
+          .expression(sql`select ${id}, value from json_each(${JSON.stringify(assetIds)})`)
+          .execute()
+      : insert.values(assetIds.map((assetId) => ({ memoriesId: id, assetId }))).execute();
   }
 
   @Chunked({ paramIndex: 1 })

@@ -26,6 +26,9 @@ const withAlbumUsers = (authUserId?: string) => (eb: ExpressionBuilder<DB, 'albu
       .whereRef('album_user.albumId', '=', 'album.id')
       .select('album_user.role')
       .select((eb) => jsonObjectFrom(eb.selectFrom(dummy).select(columns.user)).$notNull().as('user'))
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) =>
+        qb.orderBy((eb) => eb('album_user.role', '=', AlbumUserRole.Owner), 'desc'),
+      )
       .orderBy('album_user.role')
       .$if(!!authUserId, (qb) => qb.orderBy((eb) => eb('album_user.userId', '=', authUserId!), 'desc'))
       .orderBy('user.name', 'asc'),
@@ -53,8 +56,12 @@ export class AlbumRepository {
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
   getById(id: string, authUserId?: string) {
-    return this.db
-      .with('album_user', (qb) => qb.selectFrom('album_user').selectAll().where('album_user.albumId', '=', id))
+    const db = process.env.IMMICH_MEDIA_BUCKET
+      ? this.db
+      : this.db.with('album_user', (qb) =>
+          qb.selectFrom('album_user').selectAll().where('album_user.albumId', '=', id),
+        );
+    return db
       .selectFrom('album')
       .selectAll('album')
       .where('album.id', '=', id)
@@ -86,7 +93,10 @@ export class AlbumRepository {
   }
 
   @GenerateSql({ params: [DummyValue.UUID, [DummyValue.UUID]] })
-  @ChunkedSet({ paramIndex: 1 })
+  @Chunked({
+    paramIndex: 1,
+    mergeFn: (chunks: Map<string, string[]>[]) => new Map(chunks.flatMap((chunk) => [...chunk])),
+  })
   async getByAssetIds(ownerId: string, assetIds: string[]): Promise<Map<string, string[]>> {
     if (assetIds.length === 0) {
       return new Map();
@@ -128,14 +138,17 @@ export class AlbumRepository {
       return [];
     }
 
+    const date = process.env.IMMICH_MEDIA_BUCKET
+      ? sql<Date>`date("asset"."localDateTime")`
+      : sql<Date>`("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date`;
     return (
       this.db
         .selectFrom('asset')
         .$call(withDefaultVisibility)
         .innerJoin('album_asset', 'album_asset.assetId', 'asset.id')
         .select('album_asset.albumId as albumId')
-        .select((eb) => eb.fn.min(sql<Date>`("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date`).as('startDate'))
-        .select((eb) => eb.fn.max(sql<Date>`("asset"."localDateTime" AT TIME ZONE 'UTC'::text)::date`).as('endDate'))
+        .select((eb) => eb.fn.min(date).as('startDate'))
+        .select((eb) => eb.fn.max(date).as('endDate'))
         // lastModifiedAssetTimestamp is only used in mobile app, please remove if not need
         .select((eb) => eb.fn.max('asset.updatedAt').as('lastModifiedAssetTimestamp'))
         .select((eb) => sql<number>`${eb.fn.count('asset.id')}::int`.as('assetCount'))
@@ -255,6 +268,16 @@ export class AlbumRepository {
       return;
     }
 
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await this.db
+        .insertInto('album_asset')
+        .columns(['albumId', 'assetId'])
+        .expression(sql`select ${albumId}, value from json_each(${JSON.stringify(assetIds)}) where true`)
+        .onConflict((oc) => oc.doNothing())
+        .execute();
+      return;
+    }
+
     await this.db
       .insertInto('album_asset')
       .expression((eb) =>
@@ -279,6 +302,23 @@ export class AlbumRepository {
   ) {
     if (albumUsers.every((u) => u.role !== AlbumUserRole.Owner)) {
       throw new Error('Album must have an owner');
+    }
+
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (tx) => {
+        const { id } = await tx.insertInto('album').values(album).returning('id').executeTakeFirstOrThrow();
+        await tx
+          .insertInto('album_user')
+          .values(albumUsers.map(({ userId, role }) => ({ albumId: id, userId, role })))
+          .execute();
+        await new AlbumRepository(tx).addAssetIds(id, assetIds);
+        return tx
+          .selectFrom('album')
+          .selectAll()
+          .select(withAlbumUsers(authUserId))
+          .where('id', '=', id)
+          .executeTakeFirstOrThrow();
+      });
     }
 
     const userIds = albumUsers.map((u) => u.userId);
@@ -320,6 +360,19 @@ export class AlbumRepository {
   }
 
   update(id: string, album: Updateable<AlbumTable>, authUserId: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (tx) => {
+        await tx.updateTable('album').set(album).where('id', '=', id).execute();
+        return tx
+          .selectFrom('album')
+          .selectAll()
+          .select(withSharedLink)
+          .select(withAlbumUsers(authUserId))
+          .where('id', '=', id)
+          .executeTakeFirstOrThrow();
+      });
+    }
+
     return this.db
       .updateTable('album')
       .set(album)
@@ -334,7 +387,7 @@ export class AlbumRepository {
     await this.db.deleteFrom('album').where('id', '=', id).execute();
   }
 
-  @Chunked({ chunkSize: 30_000 })
+  @Chunked({ chunkSize: process.env.IMMICH_MEDIA_BUCKET ? 15_000 : 30_000 })
   async addAssetIdsToAlbums(values: { albumId: string; assetId: string }[]): Promise<void> {
     if (values.length === 0) {
       return;
@@ -420,6 +473,7 @@ export class AlbumRepository {
   async copyAlbums({ sourceAssetId, targetAssetId }: { sourceAssetId: string; targetAssetId: string }) {
     return this.db
       .insertInto('album_asset')
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.columns(['albumId', 'assetId']))
       .expression((eb) =>
         eb
           .selectFrom('album_asset')

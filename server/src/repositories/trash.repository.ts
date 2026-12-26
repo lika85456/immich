@@ -3,6 +3,7 @@ import { InjectKysely } from 'nestjs-kysely';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { AssetStatus } from 'src/enum.js';
 import { DB } from 'src/schema/index.js';
+import { anyUuid } from 'src/utils/database.js';
 
 export class TrashRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
@@ -44,7 +45,7 @@ export class TrashRepository {
     const { numUpdatedRows } = await this.db
       .updateTable('asset')
       .where('status', '=', AssetStatus.Trashed)
-      .where('id', 'in', ids)
+      .$call((qb) => (process.env.IMMICH_MEDIA_BUCKET ? qb.where('id', '=', anyUuid(ids)) : qb.where('id', 'in', ids)))
       .set({ status: AssetStatus.Active, deletedAt: null })
       .executeTakeFirst();
 

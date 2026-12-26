@@ -174,7 +174,7 @@ class AlbumSync extends BaseSync {
   getUpserts(options: SyncQueryOptions) {
     const userId = options.userId;
     return this.upsertQuery('album', options)
-      .distinctOn(['album.id', 'album.updateId'])
+      .$if(!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.distinctOn(['album.id', 'album.updateId']))
       .leftJoin('album_user as album_users', 'album.id', 'album_users.albumId')
       .where('album_users.userId', '=', userId)
       .select([
@@ -197,6 +197,18 @@ class AlbumSync extends BaseSync {
   }
 }
 
+function streamAssets<T extends { isFavorite: boolean }>(query: { stream(): AsyncIterableIterator<T> }) {
+  const rows = query.stream();
+  return process.env.IMMICH_MEDIA_BUCKET ? normalizeFavorites(rows) : rows;
+}
+
+async function* normalizeFavorites<T extends { isFavorite: boolean | number }>(rows: AsyncIterable<T>) {
+  for await (const row of rows) {
+    row.isFavorite = Boolean(row.isFavorite);
+    yield row;
+  }
+}
+
 class AlbumAssetSync extends BaseSync {
   @GenerateSql({ params: [dummyBackfillOptions, DummyValue.UUID, DummyValue.UUID], stream: true })
   getBackfill(options: SyncBackfillOptions, albumId: string, userId: string) {
@@ -214,7 +226,7 @@ class AlbumAssetSync extends BaseSync {
       )
       .select('album_asset.updateId')
       .where('album_asset.albumId', '=', albumId)
-      .stream();
+      .$call(streamAssets);
   }
 
   @GenerateSql({ params: [dummyQueryOptions, { updateId: DummyValue.UUID }], stream: true })
@@ -236,7 +248,7 @@ class AlbumAssetSync extends BaseSync {
       .where('album_asset.updateId', '<=', albumToAssetAck.updateId) // Ensure we only send updates for assets that the client already knows about
       .innerJoin('album_user', 'album_user.albumId', 'album_asset.albumId')
       .where('album_user.userId', '=', userId)
-      .stream();
+      .$call(streamAssets);
   }
 
   @GenerateSql({ params: [dummyQueryOptions], stream: true })
@@ -257,7 +269,7 @@ class AlbumAssetSync extends BaseSync {
       )
       .innerJoin('album_user', 'album_user.albumId', 'album_asset.albumId')
       .where('album_user.userId', '=', userId)
-      .stream();
+      .$call(streamAssets);
   }
 }
 
@@ -666,7 +678,7 @@ class PartnerAssetsSync extends BaseSync {
       .select(sql.val(false).as('isFavorite'))
       .select('asset.updateId')
       .where('ownerId', '=', partnerId)
-      .stream();
+      .$call(streamAssets);
   }
 
   @GenerateSql({ params: [dummyQueryOptions], stream: true })
@@ -688,7 +700,7 @@ class PartnerAssetsSync extends BaseSync {
       .where('ownerId', 'in', (eb) =>
         eb.selectFrom('partner').select(['sharedById']).where('sharedWithId', '=', options.userId),
       )
-      .stream();
+      .$call(streamAssets);
   }
 }
 

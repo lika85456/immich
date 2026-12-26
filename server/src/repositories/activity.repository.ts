@@ -30,11 +30,16 @@ export class ActivityRepository {
       .innerJoin('user as user2', (join) =>
         join.onRef('user2.id', '=', 'activity.userId').on('user2.deletedAt', 'is', null),
       )
-      .innerJoinLateral(
-        (eb) => eb.selectFrom(dummy).select(columns.user2).as('user'),
-        (join) => join.onTrue(),
+      .$call((qb) =>
+        process.env.IMMICH_MEDIA_BUCKET
+          ? qb.select((eb) => jsonObjectFrom(eb.selectFrom(dummy).select(columns.user2)).$notNull().as('user'))
+          : qb
+              .innerJoinLateral(
+                (eb) => eb.selectFrom(dummy).select(columns.user2).as('user'),
+                (join) => join.onTrue(),
+              )
+              .select((eb) => eb.fn.toJson('user').as('user')),
       )
-      .select((eb) => eb.fn.toJson('user').as('user'))
       .leftJoin('asset', 'asset.id', 'activity.assetId')
       .$if(!!userId, (qb) => qb.where('activity.userId', '=', userId!))
       .$if(assetId === null, (qb) => qb.where('assetId', 'is', null))

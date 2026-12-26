@@ -65,12 +65,37 @@ const withSharedLinkAlbum = (eb: ExpressionBuilder<DB, 'shared_link'>) => {
     .where('album.deletedAt', 'is', null);
 };
 
+const withSqliteAlbum = (eb: ExpressionBuilder<DB, 'shared_link'>) =>
+  jsonObjectFrom(withSharedLinkAlbum(eb).select(withAlbumOwner))
+    .$castTo<ShallowDehydrateObject<Album> | null>()
+    .as('album');
+
+const withSqliteAssets = (eb: ExpressionBuilder<DB, 'shared_link'>, includeDeleted = false) =>
+  jsonArrayFrom(
+    eb
+      .selectFrom('shared_link_asset')
+      .innerJoin('asset', 'asset.id', 'shared_link_asset.assetId')
+      .innerJoin('asset_exif', 'asset_exif.assetId', 'asset.id')
+      .whereRef('shared_link_asset.sharedLinkId', '=', 'shared_link.id')
+      .$if(!includeDeleted, (qb) => qb.where('asset.deletedAt', 'is', null))
+      .selectAll('asset')
+      .select((eb) => jsonObjectFrom(eb.selectFrom(dummy).select(columns.exif)).$notNull().as('exifInfo'))
+      .orderBy('asset.fileCreatedAt', 'asc'),
+  ).as('assets');
+
 @Injectable()
 export class SharedLinkRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
 
   @GenerateSql({ params: [DummyValue.UUID, DummyValue.UUID] })
   get(userId: string, id: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.sqliteLinks(userId)
+        .select((eb) => withSqliteAssets(eb))
+        .where('shared_link.id', '=', id)
+        .executeTakeFirst();
+    }
+
     return this.db
       .selectFrom('shared_link')
       .selectAll('shared_link')
@@ -93,11 +118,31 @@ export class SharedLinkRepository {
       .executeTakeFirst();
   }
 
+  private sqliteLinks(userId: string) {
+    return this.db
+      .selectFrom('shared_link')
+      .selectAll('shared_link')
+      .select(withSqliteAlbum)
+      .where('shared_link.userId', '=', userId)
+      .where((eb) =>
+        eb.or([eb('shared_link.type', '=', SharedLinkType.Individual), eb.exists(withSharedLinkAlbum(eb))]),
+      )
+      .orderBy('shared_link.createdAt', 'desc');
+  }
+
   @GenerateSql(
     { params: [{ userId: DummyValue.UUID }] },
     { name: 'album', params: [{ userId: DummyValue.UUID, albumId: DummyValue.UUID }] },
   )
   async getAll({ userId, id, albumId }: SharedLinkSearchOptions) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.sqliteLinks(userId)
+        .$if(!albumId, (qb) => qb.select((eb) => jsonArrayFrom(withSharedAssets(eb).limit(1)).as('assets')))
+        .$if(!!albumId, (qb) => qb.where('shared_link.albumId', '=', albumId!))
+        .$if(!!id, (qb) => qb.where('shared_link.id', '=', id!))
+        .execute();
+    }
+
     // This is a separate query so the second query's planner can do MCV lookups for the cover assets using these IDs
     const individualLinks = albumId
       ? []
@@ -195,10 +240,7 @@ export class SharedLinkRepository {
       .executeTakeFirstOrThrow();
 
     if (entity.assetIds && entity.assetIds.length > 0) {
-      await this.db
-        .insertInto('shared_link_asset')
-        .values(entity.assetIds!.map((assetId) => ({ assetId, sharedLinkId: id })))
-        .execute();
+      await this.insertAssets(id, entity.assetIds).execute();
     }
 
     return this.getSharedLinks(id);
@@ -213,10 +255,7 @@ export class SharedLinkRepository {
       .executeTakeFirstOrThrow();
 
     if (entity.assetIds && entity.assetIds.length > 0) {
-      await this.db
-        .insertInto('shared_link_asset')
-        .values(entity.assetIds!.map((assetId) => ({ assetId, sharedLinkId: id })))
-        .execute();
+      await this.insertAssets(id, entity.assetIds).execute();
     }
 
     return this.getSharedLinks(id);
@@ -226,15 +265,22 @@ export class SharedLinkRepository {
     await this.db.deleteFrom('shared_link').where('shared_link.id', '=', id).execute();
   }
 
+  private insertAssets(id: string, assetIds: string[]) {
+    const insert = this.db.insertInto('shared_link_asset');
+    return process.env.IMMICH_MEDIA_BUCKET
+      ? insert
+          .columns(['sharedLinkId', 'assetId'])
+          .expression(sql`select ${id}, value from json_each(${JSON.stringify(assetIds)}) where true`)
+      : insert.values(assetIds.map((assetId) => ({ assetId, sharedLinkId: id })));
+  }
+
   @ChunkedArray({ paramIndex: 1 })
   async addAssets(id: string, assetIds: string[]) {
     if (assetIds.length === 0) {
       return [];
     }
 
-    return await this.db
-      .insertInto('shared_link_asset')
-      .values(assetIds.map((assetId) => ({ assetId, sharedLinkId: id })))
+    return await this.insertAssets(id, assetIds)
       .onConflict((oc) => oc.doNothing())
       .returning(['shared_link_asset.assetId'])
       .execute();
@@ -242,6 +288,15 @@ export class SharedLinkRepository {
 
   @GenerateSql({ params: [DummyValue.UUID] })
   private getSharedLinks(id: string) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db
+        .selectFrom('shared_link')
+        .selectAll()
+        .select((eb) => withSqliteAssets(eb, true))
+        .where('id', '=', id)
+        .executeTakeFirstOrThrow();
+    }
+
     return this.db
       .selectFrom('shared_link')
       .selectAll('shared_link')

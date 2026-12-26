@@ -2,6 +2,7 @@ import type { Kysely } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { DB } from 'src/schema/index.js';
+import { anyUuid } from 'src/utils/database.js';
 
 export class SharedLinkAssetRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
@@ -10,7 +11,11 @@ export class SharedLinkAssetRepository {
     const deleted = await this.db
       .deleteFrom('shared_link_asset')
       .where('shared_link_asset.sharedLinkId', '=', sharedLinkId)
-      .where('shared_link_asset.assetId', 'in', assetId)
+      .$call((qb) =>
+        process.env.IMMICH_MEDIA_BUCKET
+          ? qb.where('shared_link_asset.assetId', '=', anyUuid(assetId))
+          : qb.where('shared_link_asset.assetId', 'in', assetId),
+      )
       .returning('assetId')
       .execute();
 
@@ -21,6 +26,7 @@ export class SharedLinkAssetRepository {
   async copySharedLinks({ sourceAssetId, targetAssetId }: { sourceAssetId: string; targetAssetId: string }) {
     return this.db
       .insertInto('shared_link_asset')
+      .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.columns(['assetId', 'sharedLinkId']))
       .expression((eb) =>
         eb
           .selectFrom('shared_link_asset')

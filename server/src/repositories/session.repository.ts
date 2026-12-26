@@ -112,7 +112,11 @@ export class SessionRepository {
   async invalidateOAuth({ oauthSid, oauthId }: { oauthSid?: string; oauthId?: string }): Promise<string[]> {
     let query = this.db.deleteFrom('session').returning('session.id');
 
-    if (oauthSid && oauthId) {
+    if (process.env.IMMICH_MEDIA_BUCKET && oauthId) {
+      query = query
+        .where('userId', 'in', (eb) => eb.selectFrom('user').select('id').where('oauthId', '=', oauthId))
+        .$if(!!oauthSid, (qb) => qb.where('session.oauthSid', '=', oauthSid!));
+    } else if (oauthSid && oauthId) {
       query = query
         .using('user')
         .whereRef('user.id', '=', 'session.userId')

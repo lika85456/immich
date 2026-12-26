@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { InsertQueryBuilder, Insertable, Kysely, QueryCreator, Selectable, Updateable } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { columns } from 'src/database.js';
-import { Chunked, ChunkedSet, DummyValue, GenerateSql } from 'src/decorators.js';
+import { Chunked, ChunkedArray, ChunkedSet, DummyValue, GenerateSql } from 'src/decorators.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { DB } from 'src/schema/index.js';
 import { TagAssetTable } from 'src/schema/tables/tag-asset.table.js';
@@ -97,7 +97,9 @@ export class TagRepository {
                   .fn<string>('concat', [
                     eb.cast<string>(eb.val(updated.value), 'text'),
                     eb.cast<string>(eb.val('/'), 'text'),
-                    eb.fn<string>('regexp_replace', ['child.value', eb.val('^.*/'), eb.val('')]),
+                    process.env.IMMICH_MEDIA_BUCKET
+                      ? eb.fn<string>('immich_basename', ['child.value'])
+                      : eb.fn<string>('regexp_replace', ['child.value', eb.val('^.*/'), eb.val('')]),
                   ])
                   .as('value'),
               ])
@@ -112,7 +114,9 @@ export class TagRepository {
                   .fn<string>('concat', [
                     'parent.value',
                     eb.cast<string>(eb.val('/'), 'text'),
-                    eb.fn<string>('regexp_replace', ['child.value', eb.val('^.*/'), eb.val('')]),
+                    process.env.IMMICH_MEDIA_BUCKET
+                      ? eb.fn<string>('immich_basename', ['child.value'])
+                      : eb.fn<string>('regexp_replace', ['child.value', eb.val('^.*/'), eb.val('')]),
                   ])
                   .as('value'),
               ]);
@@ -177,7 +181,7 @@ export class TagRepository {
   }
 
   @GenerateSql({ params: [[{ assetId: DummyValue.UUID, tagIds: DummyValue.UUID }]] })
-  @Chunked()
+  @ChunkedArray()
   upsertAssetIds(items: Insertable<TagAssetTable>[]) {
     if (items.length === 0) {
       return Promise.resolve([]);
@@ -231,6 +235,31 @@ export class TagRepository {
   }
 
   insertTagWithClosures(insertTag: (db: QueryCreator<DB>) => InsertQueryBuilder<DB, 'tag', Selectable<TagTable>>) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (tx) => {
+        const tag = await insertTag(tx).executeTakeFirstOrThrow();
+        await tx
+          .insertInto('tag_closure')
+          .values({ id_ancestor: tag.id, id_descendant: tag.id })
+          .onConflict((oc) => oc.doNothing())
+          .execute();
+        if (tag.parentId) {
+          await tx
+            .insertInto('tag_closure')
+            .columns(['id_ancestor', 'id_descendant'])
+            .expression((eb) =>
+              eb
+                .selectFrom('tag_closure')
+                .select(['id_ancestor', eb.val(tag.id).as('id_descendant')])
+                .where('id_descendant', '=', tag.parentId!),
+            )
+            .onConflict((oc) => oc.doNothing())
+            .execute();
+        }
+        return tag;
+      });
+    }
+
     return this.db
       .with('created_tag', insertTag)
       .with('created_tag_closures', (db) =>
