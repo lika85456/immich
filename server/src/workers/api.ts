@@ -24,7 +24,9 @@ async function bootstrap() {
     routeResolutionStrategy: 'specificity',
   });
   app.get(AppRepository).setCloseFn(() => app.close());
-  await futoBackupsEvents.listen(app.get(YuccaService, { strict: false }));
+  if (!process.env.IMMICH_MEDIA_BUCKET) {
+    await futoBackupsEvents.listen(app.get(YuccaService, { strict: false }));
+  }
 
   await configureExpress(app, {
     ssr: ApiService,

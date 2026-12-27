@@ -347,7 +347,7 @@ export class MaintenanceWorkerService {
       progress: 0,
     });
 
-    await this.moduleRef.get(YuccaService, { strict: false }).withLeadershipPaused(() =>
+    const restore = () =>
       this.databaseBackupService.restoreDatabaseBackup(filename, (task, progress) =>
         this.setStatus({
           active: true,
@@ -355,8 +355,12 @@ export class MaintenanceWorkerService {
           progress,
           task,
         }),
-      ),
-    );
+      );
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      await restore();
+    } else {
+      await this.moduleRef.get(YuccaService, { strict: false }).withLeadershipPaused(restore);
+    }
 
     await this.setAction({
       action: MaintenanceAction.End,
