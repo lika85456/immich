@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from client import Client, Failure, check, eventually, summary
 from media import GPS, TAKEN, inspect, photo, video
+from rufh import append, range_rates, resumable, start, start_headers
 from uploads import chunked, derivatives, playback, upload, verify_original
 
 DENIED = (400, 403, 404)
@@ -42,6 +43,32 @@ def metadata(ctx, asset, fixture):
     else:
         check(data["type"] == "VIDEO" and data["duration"] > 0 and data["width"] == 1280, "video metadata")
     return data
+
+
+def v4image(ctx):
+    f = photo(ctx.folder)
+    data = f.path.read_bytes()
+    api = ctx.api
+    headers = start_headers(f)
+    api.request(
+        "POST",
+        "/uploads",
+        data[:-1] + bytes([data[-1] ^ 1]),
+        headers=headers | {"Upload-Complete": "?1"},
+        expect=400,
+    )
+    path = start(api, headers, data[:4096])
+    xmp = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>'
+        b"</rdf:RDF></x:xmpmeta>"
+    )
+    api.request("PUT", path + "/sidecar", xmp, headers={"Content-Type": "application/xml"}, expect=204)
+    result = append(api, path, f.size, data[4096:], 4096, True, 200)
+    check(result["status"] == "created", "image did not recover from checksum rejection")
+    verify_original(api, result["id"], f)
+    check(metadata(ctx, result["id"], f)["exifInfo"]["rating"] == 4, "v4 XMP rating missing")
+    return {"checksum_rejection": True, "reupload": True, "xmp": True, "sha256": True}
 
 
 def image(ctx):
@@ -101,6 +128,8 @@ def movie(ctx, large=False):
     metadata(ctx, asset, f)
     derivatives(ctx.api, asset, f, ctx.timeout)
     metrics["codec"] = playback(ctx.api, asset, f, ctx.timeout)
+    if large:
+        metrics["range_MiB_s"] = range_rates(ctx.api, asset, f)
     return metrics
 
 
@@ -494,7 +523,7 @@ def account(ctx):
     check(api.get(path)["visibility"] == "timeline" and api.get(stats) == after, "restore from locked folder")
 
 
-def sync(ctx):
+def sync(ctx, v4=False):
     api = ctx.api
     types = [
         "AuthUsersV2", "UsersV1", "PartnersV1", "AssetsV2", "StacksV1", "PartnerAssetsV2",
@@ -502,6 +531,10 @@ def sync(ctx):
         "AssetExifsV1", "AlbumAssetExifsV1", "AssetOcrV1", "PartnerAssetExifsV1", "MemoriesV2",
         "MemoryToAssetsV2", "PeopleV1", "AssetFacesV3", "UserMetadataV1", "AssetMetadataV1", "AssetEditsV1",
     ]
+
+    if v4:
+        types[types.index("AlbumsV2")] = "AlbumsV3"
+        types.append("PendingResetV1")
 
     def stream(reset=False):
         body = {"types": types, "reset": reset}
@@ -526,7 +559,8 @@ def sync(ctx):
     initial = stream(reset=True)
     photos = {r["data"]["id"]: r["data"] for r in initial if r["type"] == "AssetV2"}
     check(asset in photos and other in photos and photos[asset]["checksum"] == fixture.checksum, "initial sync data")
-    check(any(r["type"] == "AlbumV2" and r["data"]["id"] == album["id"] for r in initial), "album sync")
+    album_type = "AlbumV3" if v4 else "AlbumV2"
+    check(any(r["type"] == album_type and r["data"]["id"] == album["id"] for r in initial), "album sync")
     acknowledge(initial)
     api.call("PUT", "/assets/" + asset, {"isFavorite": True})
     delta = stream()
@@ -607,6 +641,8 @@ GROUPS = {
     "image": image,
     "gateway": gateway,
     "chunks": chunks,
+    "resumable": resumable,
+    "v4image": v4image,
     "video": movie,
     "large": lambda ctx: movie(ctx, True),
     "timeline": timeline,
@@ -619,5 +655,6 @@ GROUPS = {
     "ocr": ocr,
     "account": account,
     "sync": sync,
+    "sync4": lambda ctx: sync(ctx, v4=True),
     "performance": performance,
 }

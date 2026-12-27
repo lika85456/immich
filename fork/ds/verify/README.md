@@ -32,6 +32,8 @@ Omit `--groups` to run everything. Each group creates its own fixtures. JSON lin
 | image | Random JPEG, camera and GPS EXIF, capture time, duplicate preflight and multipart retry, SHA-1 API checksum, SHA-256 download, beginning and end ranges, decodable thumbnail and preview |
 | gateway | Private HEAD, content length, ETag, conditional 304, invalid range 416, stale If-Range, anonymous denial and internal header protection |
 | chunks | Invalid length, wrong checksum and restart, cross-account isolation, XMP sidecar rating, resume and finish replay |
+| resumable | v4 partial POST above 100 MiB, HEAD, cancellation, stale offset, PATCH, duplicate, SHA-256 and H.264 playback |
+| v4image | v4 JPEG checksum rejection, retry, XMP sidecar, EXIF and SHA-256 |
 | video | Short MJPEG MOV, metadata, poster sizes, original integrity, ranged playback and decoded transcode |
 | large | Real noisy MOV above 100 MiB, 8 MiB PUTs, disconnect and resume, stale offset and premature finish conflicts, 202 polling, finish replay, original SHA-256 and video checks |
 | timeline | Structured and legacy search, rating, favorites, map coordinates, bounding boxes, archive, trash and scoped restore |
@@ -44,11 +46,12 @@ Omit `--groups` to run everything. Each group creates its own fixtures. JSON lin
 | ocr | Rendered word recognition, confidence and OCR search |
 | account | Preference isolation, profile picture creation, replacement and deletion, image statistics and calendar counts, PIN setup, change and reset, locked folder visibility and original downloads |
 | sync | Mobile JSON lines stream, initial checksums and albums, incremental favorite updates, acknowledgment replay protection and asset backfill |
+| sync4 | Mobile sync with AlbumsV3 and PendingResetV1, including incremental updates and selective backfill |
 | performance | Concurrent uploads, duplicate races and mixed asset, metadata search, timeline and thumbnail reads |
 
 Before removing accounts the verifier waits for active and waiting jobs to drain and checks for increases in failed job counts. Run on a dedicated installation since these counts cover all users.
 
-Throughput is measured from the client. Chunk throughput includes the deliberate resume and finish. Percentiles use nearest rank. Mixed read latency includes connection startup where applicable. The default sample is four workers and 40 reads. Set an explicit `--p95-ms` threshold for a release gate. Use a longer workload for capacity planning.
+Throughput is measured from the client. Chunk throughput includes the deliberate resume and finish. The large group also times accepted data PUTs and finalization separately, then alternates single and four-way range downloads twice after transcoding and verifies every reconstructed SHA-256. Percentiles use nearest rank. Mixed read latency includes connection startup where applicable. The default sample is four workers and 40 reads. Set an explicit `--p95-ms` threshold for a release gate. Use a longer workload for capacity planning.
 
 ML and OCR groups fail if disabled. The generated images test retrieval and OCR, without evaluating semantic rank or face identification. Video checks expect the default transcoding policy to convert MJPEG. These API checks cannot establish whether the Worker is stateless, inspect S3 deletion directly, prove Redis is absent, or validate recovery across a forced restart.
 

@@ -55,6 +55,7 @@ def chunked(client, fixture, timeout, *, peer=None, sidecar=False):
         put(0, xmp, len(xmp), suffix="/sidecar", length=len(xmp))
         finish["sidecar"] = {"size": len(xmp), "checksum": hashlib.sha1(xmp).hexdigest()}
 
+    timings.clear()
     step = min(8 * MIB, fixture.size // 2)
     start = time.monotonic()
     with fixture.path.open("rb") as source:
@@ -82,6 +83,7 @@ def chunked(client, fixture, timeout, *, peer=None, sidecar=False):
         check((status, result["status"]) in ((201, "created"), (200, "duplicate")), "incorrect finish status")
         return result
 
+    t_finish = time.monotonic()
     result = eventually("chunk finalization", complete, timeout)
     check(result["status"] == "created", "fresh upload was marked duplicate")
     duration = time.monotonic() - start
@@ -91,6 +93,10 @@ def chunked(client, fixture, timeout, *, peer=None, sidecar=False):
     return result["id"], {
         "bytes": fixture.size,
         "puts": len(timings),
+        "puts_s": round(sum(timings), 3),
+        "raw_MiB_s": round(fixture.size / MIB / sum(timings), 2),
+        "resume_s": round(t_finish - start - sum(timings), 3),
+        "finish_s": round(start + duration - t_finish, 3),
         "MiB_s": round(fixture.size / MIB / duration, 2),
         **summary(timings),
     }
