@@ -7,7 +7,7 @@ import { AlbumFactory } from 'test/factories/album.factory.js';
 import { AssetFactory } from 'test/factories/asset.factory.js';
 import { UserFactory } from 'test/factories/user.factory.js';
 import { userStub } from 'test/fixtures/user.stub.js';
-import { getForAlbum, getForStorageTemplate } from 'test/mappers.js';
+import { getForAlbum, getForAsset, getForStorageTemplate } from 'test/mappers.js';
 import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 const motionAsset = AssetFactory.from({ type: AssetType.Video }).exif().build();
@@ -133,6 +133,18 @@ describe(StorageTemplateService.name, () => {
   });
 
   describe('handleMigrationSingle', () => {
+    it('skips removed assets but reports missing metadata for active assets on Durable Stack', async () => {
+      vi.stubEnv('IMMICH_MEDIA_BUCKET', 'test');
+      try {
+        mocks.assetJob.getForStorageTemplateJob.mockResolvedValue(undefined);
+        mocks.asset.getById.mockResolvedValueOnce(undefined).mockResolvedValueOnce(getForAsset(testAsset));
+        await expect(sut.handleMigrationSingle({ id: testAsset.id })).resolves.toBe(JobStatus.Skipped);
+        await expect(sut.handleMigrationSingle({ id: testAsset.id })).resolves.toBe(JobStatus.Failed);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('should skip when storage template is disabled', async () => {
       mocks.systemMetadata.get.mockResolvedValue({ storageTemplate: { enabled: false } });
 

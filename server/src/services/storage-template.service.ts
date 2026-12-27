@@ -15,6 +15,7 @@ import {
   AssetFileType,
   AssetPathType,
   AssetType,
+  AssetVisibility,
   DatabaseLock,
   JobName,
   JobStatus,
@@ -171,6 +172,12 @@ export class StorageTemplateService extends BaseService {
 
     const asset = await this.assetJobRepository.getForStorageTemplateJob(id);
     if (!asset) {
+      if (process.env.IMMICH_MEDIA_BUCKET) {
+        const current = await this.assetRepository.getById(id);
+        if (!current || current.deletedAt || current.visibility === AssetVisibility.Hidden) {
+          return JobStatus.Skipped;
+        }
+      }
       return JobStatus.Failed;
     }
 

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Duration } from 'luxon';
 import { readFile } from 'node:fs/promises';
+import { setTimeout } from 'node:timers/promises';
 import { MachineLearningConfig } from 'src/dtos/config.dto.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { mediaBucket } from 'src/repositories/media-bucket.js';
@@ -160,6 +161,24 @@ export class MachineLearningRepository {
     return this.healthyMap[url];
   }
 
+  private async request(url: URL, body: FormData) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await fetch(url, { method: 'POST', body });
+        if (!process.env.IMMICH_MEDIA_BUCKET || attempt >= 3 || ![502, 503, 504].includes(response.status)) {
+          return response;
+        }
+        await response.body?.cancel();
+      } catch (error) {
+        if (!process.env.IMMICH_MEDIA_BUCKET || attempt >= 3 || !(error instanceof TypeError)) {
+          throw error;
+        }
+      }
+      this.logger.warn(`Retrying machine learning prediction after a transient failure (retry ${attempt + 1})`);
+      await setTimeout(500 * 2 ** attempt);
+    }
+  }
+
   private async predict<T>(payload: ModelPayload, config: MachineLearningRequest): Promise<T> {
     const formData = await this.getFormData(payload, config);
 
@@ -169,7 +188,7 @@ export class MachineLearningRepository {
       ...this.config.urls.filter((url) => !this.isHealthy(url)),
     ]) {
       try {
-        const response = await fetch(new URL('predict', url), { method: 'POST', body: formData });
+        const response = await this.request(new URL('predict', url), formData);
         if (response.ok) {
           this.setHealthy(url, true);
           return response.json();
