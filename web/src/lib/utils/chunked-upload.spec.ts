@@ -1,8 +1,8 @@
-import { ApiError, cancelUploadRequests, sleep, uploadRequest } from '#lib/utils.ts';
+import { ApiError, cancelUploadRequests, uploadRequest } from '#lib/utils.ts';
 import { chunkedUpload } from '#lib/utils/chunked-upload.ts';
 import { test } from '#test/unit/fixtures.ts';
 import { AssetMediaStatus, getBaseUrl } from '@immich/sdk';
-import { beforeEach, describe, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest';
 
 vi.mock('#lib/utils.ts', { spy: true });
 
@@ -20,7 +20,11 @@ describe('chunked uploads', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     send.mockReset();
-    vi.mocked(sleep).mockResolvedValue(0);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   test('sends bounded chunks, preserves query parameters and metadata, and polls for completion', async () => {
@@ -31,7 +35,11 @@ describe('chunked uploads', () => {
       .mockResolvedValueOnce({ status: 202, data: { status: 'processing' } })
       .mockResolvedValueOnce({ status: 201, data: result });
 
-    await expect(upload()).resolves.toEqual(result);
+    const pending = upload();
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(send).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual(result);
 
     const url = `${getBaseUrl()}/chunked-upload/${checksum}`;
     const calls = send.mock.calls.map(([request]) => request);
@@ -49,7 +57,6 @@ describe('chunked uploads', () => {
     expect(JSON.parse(calls[3].data as string)).toEqual({ originalFileName: file.name, size, fields, checksum });
     expect(calls[4]).toEqual(calls[3]);
     expect(progress).toHaveBeenLastCalledWith(size, size);
-    expect(sleep).toHaveBeenCalledWith(3000);
   });
 
   test('resumes after interrupted transfers and reconciles a lost response without resending the full file', async () => {
@@ -61,9 +68,14 @@ describe('chunked uploads', () => {
       .mockResolvedValueOnce({ status: 200, data: { size } })
       .mockResolvedValueOnce({ status: 200, data: { ...result, status: AssetMediaStatus.Duplicate } });
 
-    await expect(upload()).resolves.toEqual({ ...result, status: AssetMediaStatus.Duplicate });
+    const pending = upload();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(send).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(send).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toEqual({ ...result, status: AssetMediaStatus.Duplicate });
     expect(send.mock.calls.slice(1, 5).map(([{ data }]) => (data as Blob).size)).toEqual([11, 11, 3, 3]);
-    expect(sleep).toHaveBeenCalledTimes(2);
   });
 
   test('resumes a finish conflict from the server offset', async () => {
@@ -78,7 +90,9 @@ describe('chunked uploads', () => {
 
   test('limits retries and rejects permanent errors immediately', async () => {
     send.mockRejectedValue(new ApiError('Server error', 502, ''));
-    await expect(upload()).rejects.toMatchObject({ statusCode: 502 });
+    const failure = expect(upload()).rejects.toMatchObject({ statusCode: 502 });
+    await vi.advanceTimersByTimeAsync(15_500);
+    await failure;
     expect(send).toHaveBeenCalledTimes(6);
     send.mockRejectedValue(new ApiError('Forbidden', 403, ''));
     await expect(upload()).rejects.toMatchObject({ statusCode: 403 });
@@ -86,9 +100,12 @@ describe('chunked uploads', () => {
   });
 
   test('cancels the upload during retry backoff', async () => {
-    vi.mocked(sleep).mockImplementationOnce(() => Promise.resolve(cancelUploadRequests()));
     send.mockRejectedValue(new ProgressEvent('error'));
-    await expect(upload()).rejects.toMatchObject({ name: 'AbortError' });
+    const cancellation = expect(upload()).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(250);
+    cancelUploadRequests();
+    await vi.advanceTimersByTimeAsync(250);
+    await cancellation;
     expect(send).toHaveBeenCalledTimes(1);
   });
 

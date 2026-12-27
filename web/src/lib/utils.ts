@@ -1,5 +1,7 @@
 import { defaultLang, locales } from '#lib/constants.ts';
 import { authManager } from '#lib/managers/auth-manager.svelte.ts';
+import { executeMutation } from '#lib/queries/client.ts';
+import { startOAuthMutation } from '#lib/queries/oauth.query.ts';
 import { alwaysLoadOriginalFile, lang, locale } from '#lib/stores/preferences.store.ts';
 import { isWebCompatibleImage } from '#lib/utils/asset-utils.ts';
 import { handleError } from '#lib/utils/handle-error.ts';
@@ -8,16 +10,12 @@ import {
   AssetMediaSize,
   AssetTypeEnum,
   MemoryType,
-  finishOAuth,
   getAssetOriginalPath,
   getAssetPlaybackPath,
   getAssetThumbnailPath,
   getBaseUrl,
   getPeopleThumbnailPath,
   getUserProfileImagePath,
-  linkOAuthAccount,
-  startOAuth,
-  unlinkOAuthAccount,
   type AssetResponseDto,
   type MemoryResponseDto,
   type PersonResponseDto,
@@ -29,14 +27,6 @@ import { toastManager, type ActionItem, type IfLike } from '@immich/ui';
 import { DateTime } from 'luxon';
 import { init, register, t } from 'svelte-i18n';
 import { derived, get } from 'svelte/store';
-
-interface DownloadRequestOptions<T = unknown> {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
-  url: string;
-  data?: T;
-  signal?: AbortSignal;
-  onDownloadProgress?: (event: ProgressEvent<XMLHttpRequestEventTarget>) => void;
-}
 
 interface DateFormatter {
   formatDate: (date: Date) => string;
@@ -78,10 +68,6 @@ export class ApiError extends Error {
     super(message);
   }
 }
-
-export const sleep = (ms: number) => {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-};
 
 let unsubscribeId = 0;
 const uploads: Record<number, () => void> = {};
@@ -132,46 +118,6 @@ export const uploadRequest = async <T>(options: UploadRequestOptions): Promise<{
   });
 };
 
-export const downloadRequest = <TBody = unknown>(options: DownloadRequestOptions<TBody> | string) => {
-  if (typeof options === 'string') {
-    options = { url: options };
-  }
-
-  const { signal, method = 'GET', url, data: body, onDownloadProgress: onProgress } = options;
-
-  return new Promise<{ data: Blob; status: number }>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-
-    xhr.addEventListener('error', (error) => reject(error));
-    xhr.addEventListener('abort', () => reject(new AbortError()));
-    xhr.addEventListener('load', () => {
-      if (xhr.readyState === 4 && xhr.status >= 200 && xhr.status < 300) {
-        resolve({ data: xhr.response as Blob, status: xhr.status });
-      } else {
-        reject(new ApiError(xhr.statusText, xhr.status, xhr.responseText));
-      }
-    });
-
-    if (onProgress) {
-      xhr.addEventListener('progress', (event) => onProgress(event));
-    }
-
-    if (signal) {
-      signal.addEventListener('abort', () => xhr.abort());
-    }
-
-    xhr.open(method, url);
-    xhr.responseType = 'blob';
-
-    if (body) {
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.send(JSON.stringify(body));
-    } else {
-      xhr.send();
-    }
-  });
-};
-
 let _sharedLink: SharedLinkResponseDto | undefined;
 
 export const setSharedLink = (sharedLink: typeof _sharedLink) => (_sharedLink = sharedLink);
@@ -192,7 +138,7 @@ const createUrl = (path: string, parameters?: Record<string, unknown>) => {
   return getBaseUrl() + url.pathname + url.search + url.hash;
 };
 
-type AssetUrlOptions = { id: string; cacheKey?: string | null; edited?: boolean; size?: AssetMediaSize };
+type AssetUrlOptions = { id: string; cacheKey?: string | null; edited?: boolean; size?: AssetMediaSize | 'original' };
 
 export const getAssetUrl = ({
   asset,
@@ -227,18 +173,16 @@ const forceUseOriginal = (asset: AssetResponseDto) => {
   return asset.type === AssetTypeEnum.Image && asset.duration;
 };
 
-export const targetImageSize = (asset: AssetResponseDto, forceOriginal: boolean) => {
+const targetImageSize = (asset: AssetResponseDto, forceOriginal: boolean) => {
   if (forceOriginal || get(alwaysLoadOriginalFile) || forceUseOriginal(asset)) {
-    return asset.type === AssetTypeEnum.Video || isWebCompatibleImage(asset)
-      ? AssetMediaSize.Original
-      : AssetMediaSize.Fullsize;
+    return asset.type === AssetTypeEnum.Video || isWebCompatibleImage(asset) ? 'original' : AssetMediaSize.Fullsize;
   }
   return AssetMediaSize.Preview;
 };
 
 export const getAssetMediaUrl = (options: AssetUrlOptions) => {
   const { id, size, cacheKey: c, edited = true } = options;
-  const isOriginal = size === AssetMediaSize.Original;
+  const isOriginal = size === 'original';
   const path = isOriginal ? getAssetOriginalPath(id) : getAssetThumbnailPath(id);
   return createUrl(path, { ...authManager.params, size: isOriginal ? undefined : size, c, edited });
 };
@@ -259,8 +203,8 @@ export const getAssetHlsSessionUrl = (id: string, sessionId: string) => {
 export const getProfileImageUrl = (user: UserResponseDto) =>
   createUrl(getUserProfileImagePath(user.id), { updatedAt: user.profileChangedAt });
 
-export const getPeopleThumbnailUrl = (person: PersonResponseDto, updatedAt?: string) =>
-  createUrl(getPeopleThumbnailPath(person.id), { updatedAt: updatedAt ?? person.updatedAt });
+export const getPeopleThumbnailUrl = (person: PersonResponseDto) =>
+  createUrl(getPeopleThumbnailPath(person.id), { updatedAt: person.updatedAt });
 
 export const copyToClipboard = async (secret: string | unknown) => {
   const $t = get(t);
@@ -321,7 +265,7 @@ export const downloadUrlPost = (url: string, assetIds: string[], archiveName: st
   form.remove();
 };
 
-export const downloadBlob = (data: Blob, filename: string) => downloadUrl(URL.createObjectURL(data), filename);
+const downloadBlob = (data: Blob, filename: string) => downloadUrl(URL.createObjectURL(data), filename);
 
 export const downloadJson = (data: unknown, filename: string) => {
   const blob = new Blob([JSON.stringify(data, jsonReplacer, 2)], { type: 'application/json' });
@@ -350,27 +294,8 @@ export const oauth = {
     const value = 'autoLaunch=1';
     return location.search.includes(value);
   },
-  authorize: async (location: Location) => {
-    const $t = get(t);
-    try {
-      const redirectUri = location.href.split('?', 1)[0];
-      const { url } = await startOAuth({ oAuthConfigDto: { redirectUri } });
-      globalThis.location.assign(url);
-      return true;
-    } catch (error) {
-      handleError(error, $t('errors.unable_to_login_with_oauth'));
-      return false;
-    }
-  },
-  login: (location: Location) => {
-    return finishOAuth({ oAuthCallbackDto: { url: location.href } });
-  },
-  link: (location: Location) => {
-    return linkOAuthAccount({ oAuthCallbackDto: { url: location.href } });
-  },
-  unlink: () => {
-    return unlinkOAuthAccount();
-  },
+  authorize: (location: Location) =>
+    executeMutation(startOAuthMutation, [{ oAuthConfigDto: { redirectUri: location.href.split('?', 1)[0] } }]),
 };
 
 export const findLocale = (code: string | undefined) => {
@@ -379,12 +304,6 @@ export const findLocale = (code: string | undefined) => {
     code: language?.code,
     name: language?.name,
   };
-};
-
-export const asyncTimeout = (ms: number) => {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 };
 
 export const handlePromiseError = <T>(promise: Promise<T>): void => {
@@ -409,15 +328,6 @@ export const memoryLaneTitle = derived(t, ($t) => {
     return $t('unknown');
   };
 });
-
-export const withError = async <T>(fn: () => Promise<T>): Promise<[undefined, T] | [unknown, undefined]> => {
-  try {
-    const result = await fn();
-    return [undefined, result];
-  } catch (error) {
-    return [error, undefined];
-  }
-};
 
 // eslint-disable-next-line unicorn/prefer-code-point
 export const decodeBase64 = (data: string) => Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
@@ -461,6 +371,8 @@ export const withoutIcons = (actions: ActionItem[]): ActionItem[] =>
   actions.map((action) => ({ ...action, icon: undefined }));
 
 export const isEnabled = ({ $if }: IfLike) => $if?.() ?? true;
+
+export const getLinkProps = (action: ActionItem) => ('href' in action ? { href: action.href } : {});
 
 export const transformToTitleCase = (text: string) => {
   if (text.length === 0) {

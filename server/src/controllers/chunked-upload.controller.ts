@@ -1,12 +1,12 @@
 import { BadRequestException, Body, Controller, Headers, HttpStatus, Param, Post, Put, Req, Res } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { type Request, type Response } from 'express';
-import { ZodValidationException } from 'nestjs-zod';
 import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
 import { type AuthDto } from 'src/dtos/auth.dto.js';
 import {
   ChunkedUploadFinishDto,
   ChunkedUploadHeaderDto,
+  ChunkedUploadHeaderSchema,
   ChunkedUploadParamDto,
   ChunkedUploadSizeDto,
 } from 'src/dtos/chunked-upload.dto.js';
@@ -49,11 +49,11 @@ export class ChunkedUploadController {
   }
 
   private append(auth: AuthDto, id: string, headers: ChunkedUploadHeaderDto, req: Request, sidecar: boolean) {
-    try {
-      headers = ChunkedUploadHeaderDto.create(headers);
-    } catch (error) {
-      throw new ZodValidationException(error);
+    const parsed = ChunkedUploadHeaderSchema.safeParse(headers);
+    if (!parsed.success) {
+      throw new BadRequestException({ message: 'Validation failed', errors: parsed.error.issues });
     }
+    headers = parsed.data;
 
     // a JSON or form body would already be consumed by the body parsers
     if (req.is('application/octet-stream') === false) {

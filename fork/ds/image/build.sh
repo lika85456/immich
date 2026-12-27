@@ -11,9 +11,9 @@ out=$(realpath -m "$2")
 server=$(realpath "$3")
 web=$(realpath "$4")
 [[ "$base" != "$out" && -f "$server/main.js" && -f "$web/index.html" && -f "$web/.csp.json" ]]
-digest=72e4e51b28956016f43ca2f8074e6205d1563d826c894fe28def1da453b68e94
+digest=beddd332b338ed8258c10b2131f757ce6207f4f29ff5989510e3be1e5cea45ee
 if [[ ! -f "$base/blobs/sha256/$digest" ]]; then
-  skopeo copy "docker://ghcr.io/lika85456/immich-server@sha256:$digest" "oci:$base:original"
+  skopeo copy "docker://ghcr.io/immich-app/immich-server@sha256:$digest" "oci:$base:original"
 fi
 
 blobs="$out/blobs/sha256"

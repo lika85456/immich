@@ -1,4 +1,4 @@
-# Immich 3.4.2 on Durable Stack
+# Immich 4.0.1 on Durable Stack
 
 This branch builds on the fork's `chunked` Android upload protocol. It targets a fresh library. Do not mount an existing PostgreSQL data directory or point this build at an existing Immich file tree.
 
@@ -9,7 +9,7 @@ This branch builds on the fork's `chunked` Android upload protocol. It targets a
 | ImmichWeb | Stateless Node 24 Worker with immutable web assets, API proxy, Socket.IO upgrades and authorized S3 response streaming | None |
 | ImmichCore/main | One private Durable Machine running the Immich API, web shell, jobs, Sharp, ExifTool and FFmpeg | Replicated 24 GiB STATE disk at `/state` with metadata, job state and locks |
 | ImmichMedia | Private DS S3 bucket for originals, XMP, previews, thumbnails, profile pictures, encoded video and SQLite snapshots | Two object copies and three log copies with two synchronous acknowledgements |
-| ImmichML/main | Private Immich 3.4.2 inference server that sleeps after 20 idle minutes | Disposable model cache |
+| ImmichML/main | Private Immich 4.0.1 inference server that sleeps after 20 idle minutes | Disposable model cache |
 
 The Core machine uses one writable SQLite database in WAL mode with full synchronization, foreign keys and independent read snapshots for streaming jobs. A second SQLite file holds delayed, queued, active and failed jobs. Active jobs are eligible for replay on restart. The two processes communicate over local sockets. No PostgreSQL or Redis service is required. The checkout retains the upstream drivers for installations without the DS binding.
 
@@ -19,7 +19,7 @@ The 64 GiB cache disk at `/data` holds incomplete transfers, transient processin
 
 ## Build
 
-Use an isolated Linux amd64 sandbox with Node 24.22.1, the workspace's pinned pnpm version, Skopeo, jq and GNU tar. Run from the repository root. Keep the output directory outside the checkout.
+Use an isolated Linux amd64 sandbox with Node 26, the workspace's pinned pnpm version, Skopeo, jq and GNU tar. Run from the repository root. Keep the output directory outside the checkout.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -31,20 +31,20 @@ pnpm --dir web build
 (cd server && node src/sqlite/generate-schema.mjs --check)
 mkdir -p ../oci
 fork/ds/image/build.sh ../oci/base ../oci/core server/dist web/build packages/cli/dist
-skopeo copy docker://ghcr.io/immich-app/immich-machine-learning:v3.4.2 oci:../oci/ml:immich
+skopeo copy docker://ghcr.io/immich-app/immich-machine-learning:v4.0.1 oci:../oci/ml:immich
 ```
 
-The image builder uses the fork's pinned amd64 base manifest and overlays the compiled server, CLI, web app and entrypoint. The ML manifest used for verification was `sha256:72db2089878746176c1a5083272cd2d73e4270f839596b42bdf6b12887bbbb89`. Rebuild the base when updating native dependencies or upstream versions. Regeneration of the schema describes a fresh database. Existing installations also need an explicit migration when the schema changes.
+The image builder uses the fork's pinned amd64 base manifest and overlays the compiled server, CLI, web app and entrypoint. The ML manifest used for verification was `sha256:9abb0e727145a7ae3a446efbe6981cc2dfc5267f72595cc47abae4a6126656ce`. Rebuild the base when updating native dependencies or upstream versions. Regeneration of the schema describes a fresh database. Existing installations also need an explicit migration when the schema changes.
 
 ## Install on a new stack
 
-Run the DS v3 CLI from the trusted deployment environment. The script uses the existing DS_URL and DS_TOKEN settings. Adjust the placement patterns in [deploy.sh](deploy.sh) for another cluster. The state disk requires multiple eligible runners. Deploy the private resources first.
+Run the DS v3 CLI from the trusted deployment environment. The script uses the existing DS_URL and DS_TOKEN settings. Replace the example placement arguments below with your cluster patterns. The state disk requires multiple eligible runners. Deploy the private resources first.
 
 ```sh
 fork/ds/deploy.sh bucket
-fork/ds/deploy.sh ml ../oci/ml
+fork/ds/deploy.sh ml ../oci/ml 'runner-a*' 'runner-b*'
 ds new ImmichML/main --template ImmichML
-fork/ds/deploy.sh core ../oci/core
+fork/ds/deploy.sh core ../oci/core 'runner-a*,runner-b*,runner-c*'
 ds new ImmichCore/main --template ImmichCore
 ds ls --template ImmichCore
 ```
@@ -55,7 +55,7 @@ Create the first administrator over the private DS machine route. Supply a prote
 printf 'Authorization: Bearer %s\n' "$DS_TOKEN" | curl -fsS --header @- \
   -H 'Content-Type: application/json' --data-binary @/private/signup.json \
   "${DS_URL%/}/v1/machines/ImmichCore%2Fmain/http/api/auth/admin-sign-up" -o /dev/null
-fork/ds/deploy.sh web web/build immich.example.org
+fork/ds/deploy.sh web web/build immich.example.org 'runner-a*,runner-b*'
 ```
 
 The web step checks that signup is complete. Point the hostname at the stack's Cloudflare Tunnel using a proxied DNS record. Set the external domain in Immich administration to the public HTTPS origin. Confirm that login and `/api/server/ping` work. Keep the bucket and both machines private.

@@ -201,6 +201,7 @@ describe('SQLite asset repositories', () => {
       bitrate: 300_000,
       frameCount: 60,
       timeBase: 1000,
+      timeBaseNum: 1,
       colorPrimaries: 1,
       colorMatrix: 1,
       colorTransfer: 1,
@@ -349,7 +350,7 @@ describe('SQLite asset repositories', () => {
     expect(summary[IntegrityReport.MissingFile]).toBe(0);
   });
 
-  it('filters arbitrary paths and marks absent external originals offline once', async () => {
+  it('streams external library scan pages and marks absent originals offline', async () => {
     const { id: libraryId } = await db
       .insertInto('library')
       .values({ ownerId, name: 'Photos', importPaths: [], exclusionPatterns: [] })
@@ -357,12 +358,13 @@ describe('SQLite asset repositories', () => {
       .executeTakeFirstOrThrow();
     const existing = await create({ libraryId, isExternal: true, originalPath: '/images/{a,b}.jpg' });
     const { id } = await create({ libraryId, isExternal: true, originalPath: '/images/b.jpg' });
-    expect(await assets.filterNewExternalAssetPaths(libraryId, ['/images/{a,b}.jpg', '/images/c.jpg'])).toEqual([
-      '/images/c.jpg',
-    ]);
-    const present = (path: string) => path === existing.originalPath;
-    expect(await assets.detectOfflineExternalAssets(libraryId, present)).toBe(1);
-    expect(await assets.detectOfflineExternalAssets(libraryId, present)).toBe(0);
+    const pages: string[] = [];
+    for await (const page of assets.streamLibraryScan(libraryId)) {
+      pages.push(...page.map((row) => row.originalPath));
+    }
+    expect(pages).toEqual(['/images/b.jpg', '/images/{a,b}.jpg']);
+    await assets.setOffline([id], new Date(Date.now() + 60_000));
     expect(await assets.getById(id)).toMatchObject({ isOffline: true, deletedAt: expect.any(Date) });
+    expect(await assets.getById(existing.id)).toMatchObject({ isOffline: false });
   });
 });

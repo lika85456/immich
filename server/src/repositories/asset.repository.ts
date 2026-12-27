@@ -42,7 +42,7 @@ import {
   inSharedAlbum,
   removeUndefinedKeys,
   truncatedDate,
-  unnest,
+  withCoordinatesFilter,
   withDefaultVisibility,
   withEdits,
   withExif,
@@ -94,6 +94,7 @@ interface AssetBuilderOptions {
   assetType?: AssetType;
   visibility?: AssetVisibility;
   withCoordinates?: boolean;
+  hasCoordinates?: boolean;
   bbox?: BoundingBox;
 }
 
@@ -182,6 +183,8 @@ const withBoundingBox = <T>(qb: SelectQueryBuilder<DB, 'asset' | 'asset_exif', T
   );
 };
 
+export type LibraryScanAsset = Awaited<ReturnType<AssetRepository['getLibraryScanPage']>>[number];
+
 @Injectable()
 export class AssetRepository {
   constructor(@InjectKysely() private db: Kysely<DB>) {}
@@ -236,6 +239,7 @@ export class AssetRepository {
               bitrate: ref('excluded.bitrate'),
               frameCount: ref('excluded.frameCount'),
               timeBase: ref('excluded.timeBase'),
+              timeBaseNum: ref('excluded.timeBaseNum'),
               index: ref('excluded.index'),
               profile: ref('excluded.profile'),
               level: ref('excluded.level'),
@@ -249,6 +253,7 @@ export class AssetRepository {
               formatName: ref('excluded.formatName'),
               formatLongName: ref('excluded.formatLongName'),
               pixelFormat: ref('excluded.pixelFormat'),
+              isFragmented: ref('excluded.isFragmented'),
             })),
           );
       if (sqlite()) {
@@ -503,18 +508,59 @@ export class AssetRepository {
     if (assets.length === 0) {
       return [];
     }
-    if (sqlite() && assets.length > 1000) {
-      return this.db.transaction().execute(async (tx) => {
-        const ids: string[] = [];
-        for (const batch of chunk(assets, 1000)) {
-          const rows = await tx.insertInto('asset').values(batch).returning('id').execute();
-          ids.push(...rows.map(({ id }) => id));
-        }
-        return ids;
-      });
+    if (sqlite()) {
+      const insertBatch = async (tx: Kysely<DB>, batch: Insertable<AssetTable>[]) => {
+        const rows = await tx
+          .insertInto('asset')
+          .values(batch)
+          .onConflict((oc) =>
+            oc
+              .columns(['ownerId', 'libraryId', 'checksum'])
+              .where('libraryId', 'is not', null)
+              .doNothing(),
+          )
+          .returning('id')
+          .execute();
+        return rows.map(({ id }) => id);
+      };
+      if (assets.length > 1000) {
+        return this.db.transaction().execute(async (tx) => {
+          const ids: string[] = [];
+          for (const batch of chunk(assets, 1000)) {
+            ids.push(...(await insertBatch(tx, batch)));
+          }
+          return ids;
+        });
+      }
+      return insertBatch(this.db, assets);
     }
-    const ids = await this.db.insertInto('asset').values(assets).returning('id').execute();
-    return ids.map(({ id }) => id);
+    const inserted = await this.db
+      .with('inserted', (qb) =>
+        qb
+          .insertInto('asset')
+          .values(assets)
+          .onConflict((oc) =>
+            oc
+              .columns(['ownerId', 'libraryId', 'checksum'])
+              .where('libraryId', 'is not', null)
+              .doUpdateSet((eb) => ({
+                isOffline: sql.lit(false),
+                deletedAt: eb
+                  .case()
+                  .when('asset.status', '=', sql.lit(AssetStatus.Trashed))
+                  .then(eb.ref('asset.deletedAt'))
+                  .end(),
+              }))
+              .where('asset.isOffline', '=', sql.lit(true))
+              .where('asset.status', '!=', sql.lit(AssetStatus.Deleted)),
+          )
+          .returning(['id', sql<boolean>`xmax = 0`.as('isNew')]),
+      )
+      .selectFrom('inserted')
+      .select('id')
+      .where('isNew', '=', sql.lit(true))
+      .execute();
+    return inserted.map(({ id }) => id);
   }
 
   @GenerateSql({ params: [DummyValue.UUID, { year: 2000, day: 1, month: 1 }] })
@@ -953,7 +999,8 @@ export class AssetRepository {
           .$if(options.isDuplicate !== undefined, (qb) =>
             qb.where('asset.duplicateId', options.isDuplicate ? 'is not' : 'is', null),
           )
-          .$if(!!options.tagId, (qb) => withTagId(qb, options.tagId!)),
+          .$if(!!options.tagId, (qb) => withTagId(qb, options.tagId!))
+          .$if(options.hasCoordinates !== undefined, (qb) => withCoordinatesFilter(qb, options.hasCoordinates!)),
       )
       .selectFrom(source)
       .select(
@@ -1067,6 +1114,7 @@ export class AssetRepository {
           }),
         )
         .$if(options.isFavorite !== undefined, (qb) => qb.where('asset.isFavorite', '=', options.isFavorite!))
+        .$if(options.hasCoordinates !== undefined, (qb) => withCoordinatesFilter(qb, options.hasCoordinates!))
         .$if(!!options.withStacked, (qb) =>
           qb
             .where((eb) =>
@@ -1318,95 +1366,53 @@ export class AssetRepository {
       .execute();
   }
 
-  @GenerateSql({ params: [DummyValue.UUID, () => true] })
-  detectOfflineExternalAssets(libraryId: string, isInLibrary: (originalPath: string) => boolean): Promise<number> {
-    // read and write on one connection, so concurrent library scans can't deadlock on the pool
-    return this.db.transaction().execute(async (trx) => {
-      const query = trx
-        .selectFrom('asset')
-        .select(['asset.id', 'asset.originalPath'])
-        .where('asset.libraryId', '=', asUuid(libraryId))
-        .where('asset.isOffline', '=', false)
-        .where('asset.isExternal', '=', true);
-      if (!sqlite()) {
-        await sql`declare offline_check no scroll cursor for ${query}`.execute(trx);
-      }
-
-      let lastId: string | undefined;
-      const fetchBatch = async () => {
-        if (sqlite()) {
-          const rows = await query
-            .$if(!!lastId, (qb) => qb.where('asset.id', '>', lastId!))
-            .orderBy('asset.id')
-            .limit(JOBS_LIBRARY_PAGINATION_SIZE)
-            .execute();
-          lastId = rows.at(-1)?.id;
-          return rows;
-        }
-
-        const { rows } = await sql<{ id: string; originalPath: string }>`
-          fetch ${sql.lit(JOBS_LIBRARY_PAGINATION_SIZE)} from offline_check
-        `.execute(trx);
-        return rows;
-      };
-
-      const deletedAt = new Date();
-      let count = 0;
-      for (let rows = await fetchBatch(); rows.length > 0; rows = await fetchBatch()) {
-        const ids = rows.filter(({ originalPath }) => !isInLibrary(originalPath)).map(({ id }) => id);
-        if (ids.length === 0) {
-          continue;
-        }
-
-        // a concurrent check of the same library may have offlined these rows after the cursor was declared
-        const { numUpdatedRows } = await trx
-          .updateTable('asset')
-          .set({ isOffline: true, deletedAt })
-          .where('id', '=', anyUuid(ids))
-          .where('isOffline', '=', false)
-          .executeTakeFirst();
-        count += Number(numUpdatedRows);
-      }
-
-      return count;
-    });
-  }
-
-  @GenerateSql({ params: [DummyValue.UUID, [DummyValue.STRING]] })
-  async filterNewExternalAssetPaths(libraryId: string, paths: string[]): Promise<string[]> {
-    const result = await this.db
-      .selectFrom(
-        (sqlite()
-          ? sql<Record<string, string>>`(select value as path from json_each(${JSON.stringify(paths)}))`
-          : unnest(paths)
-        ).as('path'),
-      )
-      .select('path')
-      .where((eb) =>
-        eb.not(
-          eb.exists(
-            this.db
-              .selectFrom('asset')
-              .select('originalPath')
-              .whereRef('asset.originalPath', '=', eb.ref('path'))
-              .where('libraryId', '=', asUuid(libraryId))
-              .where('isExternal', '=', true),
-          ),
-        ),
-      )
-      .execute();
-
-    return result.map((row) => row.path as string);
-  }
-
-  async getLibraryAssetCount(libraryId: string): Promise<number> {
-    const { count } = await this.db
+  @GenerateSql({ params: [DummyValue.UUID, DummyValue.STRING] })
+  getLibraryScanPage(libraryId: string, after: string) {
+    return this.db
       .selectFrom('asset')
-      .select((eb) => eb.fn.countAll<number>().as('count'))
-      .where('libraryId', '=', asUuid(libraryId))
-      .executeTakeFirstOrThrow();
+      .select(['id', 'originalPath', 'isOffline', 'status', 'fileModifiedAt'])
+      .where('libraryId', '=', libraryId)
+      .where('isExternal', '=', true)
+      .where('originalPath', '>', after)
+      .orderBy('originalPath')
+      .limit(JOBS_LIBRARY_PAGINATION_SIZE)
+      .execute();
+  }
 
-    return count;
+  async *streamLibraryScan(libraryId: string) {
+    let after = '';
+    while (true) {
+      const page = await this.getLibraryScanPage(libraryId, after);
+      const last = page.at(-1);
+      if (!last) {
+        return;
+      }
+
+      yield page;
+      after = last.originalPath;
+    }
+  }
+
+  @GenerateSql({ params: [[DummyValue.UUID], DummyValue.DATE] })
+  setOffline(ids: string[], createdBefore: Date): Promise<unknown> {
+    return this.db
+      .updateTable('asset')
+      .set((eb) => ({ isOffline: true, deletedAt: eb.fn.coalesce('deletedAt', eb.val(createdBefore)) }))
+      .where('id', '=', anyUuid(ids))
+      .where('createdAt', '<', createdBefore)
+      .execute();
+  }
+
+  @GenerateSql({ params: [[DummyValue.UUID]] })
+  setOnline(ids: string[]): Promise<unknown> {
+    return this.db
+      .updateTable('asset')
+      .set((eb) => ({
+        isOffline: false,
+        deletedAt: eb.case().when('status', '=', sql.lit(AssetStatus.Trashed)).then(eb.ref('deletedAt')).end(),
+      }))
+      .where('id', '=', anyUuid(ids))
+      .execute();
   }
 
   private buildGetForOriginal(ids: string[], isEdited: boolean) {

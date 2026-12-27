@@ -13,7 +13,7 @@ case "${1:-}" in
     ds deploy template ImmichML --image "oci:$(realpath "$2")" \
       --env IMMICH_PORT=8080 --env IMMICH_HOST=0.0.0.0 --env MACHINE_LEARNING_REQUEST_THREADS=3 \
       --env MACHINE_LEARNING_MODEL_INTRA_OP_THREADS=3 --disk MODELS=8GiB,cache,path=/cache \
-      --memory 4GiB --cpu 4 --placement 'praha*' --placement 'demon*' \
+      --memory 4GiB --cpu 4 --placement "${3:?first placement required}" --placement "${4:?second placement required}" \
       --max-machines 1 --sleep-after '20 minutes' --update immediate "${tags[@]}"
     ;;
   core)
@@ -26,7 +26,7 @@ case "${1:-}" in
       --env IMMICH_SOURCE_URL="$source_url/tree/$commit" --env IMMICH_SOURCE_REF=durable-stack \
       --env IMMICH_SOURCE_COMMIT="$commit" --env IMMICH_THIRD_PARTY_SOURCE_URL="$source_url/tree/$commit" \
       --disk STATE=24GiB,path=/state,sync=2,copies=3 --disk MEDIA=64GiB,cache,path=/data \
-      --memory 6GiB --cpu 5 --placement 'praha*,demon*,hinge*' --max-machines 1 \
+      --memory 6GiB --cpu 5 --placement "${3:?core placement required}" --max-machines 1 \
       --sleep-after '365 days' --stop-grace '30 seconds' --update immediate "${tags[@]}"
     ;;
   web)
@@ -36,10 +36,10 @@ case "${1:-}" in
     ds deploy worker ImmichWeb --runtime node@24 --source "$root/fork/ds/worker/index.mjs" \
       --bind IMMICH_CORE=template:ImmichCore --bind IMMICH_MEDIA_BUCKET=bucket:ImmichMedia \
       --static "/_app=$(realpath "$2")/_app" --route "$3" --memory 512MiB --cpu 2 \
-      --placement 'praha*,demon*' "${tags[@]}"
+      --placement "${4:?web placement required}" "${tags[@]}"
     ;;
   *)
-    echo "Usage: $0 bucket | ml ML_OCI | core SERVER_OCI | web WEB_BUILD HOSTNAME" >&2
+    echo "Usage: $0 bucket | ml ML_OCI FIRST SECOND | core SERVER_OCI PLACEMENT | web WEB_BUILD HOSTNAME PLACEMENT" >&2
     exit 2
     ;;
 esac

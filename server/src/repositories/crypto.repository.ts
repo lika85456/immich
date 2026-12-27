@@ -47,11 +47,11 @@ export class CryptoRepository {
     return createHash('sha1').update(value).digest();
   }
 
-  hashFile(filepath: string | Buffer): Promise<Buffer> {
+  hashFile(filepath: string | Buffer, local = false): Promise<Buffer> {
     return new Promise<Buffer>((resolve, reject) => {
       const hash = createHash('sha1');
       const stream: Readable =
-        typeof filepath === 'string' && mediaBucket?.manages(filepath)
+        !local && typeof filepath === 'string' && mediaBucket?.manages(filepath)
           ? mediaBucket.stream(filepath)
           : createReadStream(filepath);
       stream.on('error', (error) => reject(error));

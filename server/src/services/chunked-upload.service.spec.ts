@@ -8,7 +8,7 @@ import { StorageCore } from 'src/cores/storage.core.js';
 import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
 import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto.js';
 import { AuthDto } from 'src/dtos/auth.dto.js';
-import { ChunkedUploadFinishDto, ChunkedUploadHeaderDto, MAX_CHUNK_LENGTH } from 'src/dtos/chunked-upload.dto.js';
+import { ChunkedUploadFinishDto, ChunkedUploadHeaderSchema, MAX_CHUNK_LENGTH } from 'src/dtos/chunked-upload.dto.js';
 import { StorageFolder } from 'src/enum.js';
 import { CryptoRepository } from 'src/repositories/crypto.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
@@ -75,12 +75,12 @@ describe(ChunkedUploadService.name, () => {
     it('should reject oversized and invalid ranges before opening a file', () => {
       const headers = { 'upload-offset': '0', 'upload-length': String(MAX_CHUNK_LENGTH * 2) };
       expect(() =>
-        ChunkedUploadHeaderDto.create({ ...headers, 'content-length': String(MAX_CHUNK_LENGTH + 1) }),
+        ChunkedUploadHeaderSchema.parse({ ...headers, 'content-length': String(MAX_CHUNK_LENGTH + 1) }),
       ).toThrow();
-      expect(() => ChunkedUploadHeaderDto.create({ ...headers, 'upload-length': '0' })).toThrow();
-      expect(() => ChunkedUploadHeaderDto.create({ ...headers, 'upload-offset': '-1' })).toThrow();
+      expect(() => ChunkedUploadHeaderSchema.parse({ ...headers, 'upload-length': '0' })).toThrow();
+      expect(() => ChunkedUploadHeaderSchema.parse({ ...headers, 'upload-offset': '-1' })).toThrow();
       expect(() =>
-        ChunkedUploadHeaderDto.create({
+        ChunkedUploadHeaderSchema.parse({
           ...headers,
           'upload-offset': '1',
           'upload-length': '1',

@@ -30,6 +30,31 @@ describe('SQLite schema', () => {
     `);
   });
 
+  it('upgrades existing libraries without losing album links or changing the backup schema', () => {
+    const schema = () =>
+      db.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name").all();
+    const expected = schema();
+    asset();
+    db.exec(`
+      INSERT INTO album (id) VALUES ('photos');
+      INSERT INTO album_asset (albumId, assetId) VALUES ('photos', 'a');
+      DROP TABLE asset_upload;
+      ALTER TABLE album DROP COLUMN isPinned;
+      ALTER TABLE asset_video DROP COLUMN timeBaseNum;
+      ALTER TABLE asset_video DROP COLUMN isFragmented;
+      ALTER TABLE auth_challenge DROP COLUMN codeChallenge;
+      ALTER TABLE session_sync_checkpoint DROP COLUMN isPendingReset;
+      DROP INDEX asset_libraryId_originalPath_idx;
+      CREATE INDEX asset_originalPath_libraryId_idx ON asset (originalPath, libraryId);
+      PRAGMA user_version = 1;
+    `);
+    initializeSchema(db);
+    expect(schema()).toEqual(expected);
+    expect(one('SELECT id, isPinned FROM album')).toEqual({ id: 'photos', isPinned: 0 });
+    expect(one('SELECT albumId, assetId FROM album_asset')).toEqual({ albumId: 'photos', assetId: 'a' });
+    expect(one('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });
+  });
+
   afterEach(() => {
     try {
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
@@ -42,11 +67,11 @@ describe('SQLite schema', () => {
   it('initializes once and exposes metadata for every column', () => {
     initializeSchema(db);
     expect(count('user')).toBe(2);
-    expect(one('PRAGMA user_version')).toEqual({ user_version: 1 });
+    expect(one('PRAGMA user_version')).toEqual({ user_version: 2 });
     expect(one('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
     expect(tables.map(({ name }) => name)).toEqual(Object.keys(columnTypes).sort());
-    expect(tables).toHaveLength(71);
+    expect(tables).toHaveLength(72);
     for (const [table, columns] of Object.entries(columnTypes)) {
       const actual = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(table);
       expect(
@@ -72,10 +97,10 @@ describe('SQLite schema', () => {
       expect(() => initializeSchema(other)).toThrow(/already exists/);
       expect(other.prepare('PRAGMA user_version').get()).toEqual({ user_version: 0 });
       expect(other.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()).toEqual([{ name: 'asset' }]);
-      other.exec('PRAGMA user_version = 2');
+      other.exec('PRAGMA user_version = 3');
       expect(() => initializeSchema(other)).toThrow(/Unsupported/);
       expect(other.isTransaction).toBe(false);
-      expect(other.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+      expect(other.prepare('PRAGMA user_version').get()).toEqual({ user_version: 3 });
     } finally {
       other.close();
     }

@@ -1,5 +1,7 @@
-import { AbortError, ApiError, sleep, trackUpload, uploadRequest } from '#lib/utils.ts';
+import { AbortError, ApiError, trackUpload, uploadRequest } from '#lib/utils.ts';
 import { getBaseUrl, type AssetMediaResponseDto } from '@immich/sdk';
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export const chunkedUploadThreshold = 90 * 1024 ** 2;
 const chunkSize = 8 * 1024 ** 2;

@@ -3,6 +3,7 @@ import { sql, type Insertable, type Kysely } from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto.js';
+import { SyncEntityType } from 'src/enum.js';
 import { DB } from 'src/schema/index.js';
 import { AssetOcrTable } from 'src/schema/tables/asset-ocr.table.js';
 
@@ -32,6 +33,7 @@ export class OcrRepository {
       if (process.env.IMMICH_MEDIA_BUCKET) {
         await trx.deleteFrom('asset_ocr').execute();
         await trx.deleteFrom('ocr_search').execute();
+        await trx.updateTable('session_sync_checkpoint').set({ isPendingReset: true }).where('type', '=', SyncEntityType.AssetOcrV1).execute();
         return;
       }
       await sql`truncate ${sql.table('asset_ocr')}`.execute(trx);

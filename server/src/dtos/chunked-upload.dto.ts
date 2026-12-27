@@ -1,4 +1,4 @@
-import { createZodDto } from 'nestjs-zod';
+import { createZodDto } from '@immich/nestjs-standard-schema/zod';
 import z from 'zod';
 import { AssetMediaCreateDto } from 'src/dtos/asset-media.dto.js';
 
@@ -16,7 +16,7 @@ const ChunkedUploadParamSchema = z.object({
 
 export class ChunkedUploadParamDto extends createZodDto(ChunkedUploadParamSchema) {}
 
-const ChunkedUploadHeaderSchema = z
+export const ChunkedUploadHeaderSchema = z
   .object({
     'upload-offset': ByteCountSchema,
     'upload-length': ByteCountSchema.pipe(z.number().positive().max(MAX_UPLOAD_LENGTH)),

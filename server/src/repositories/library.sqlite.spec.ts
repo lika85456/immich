@@ -1,4 +1,5 @@
 import { Kysely } from 'kysely';
+import { TransactionHandle } from 'src/database.js';
 import { PersonUserRole } from 'src/dtos/person.dto.js';
 import {
   AlbumUserRole,
@@ -24,7 +25,7 @@ import { SessionRepository } from 'src/repositories/session.repository.js';
 import { SharedLinkAssetRepository } from 'src/repositories/shared-link-asset.repository.js';
 import { SharedLinkRepository } from 'src/repositories/shared-link.repository.js';
 import { SyncCheckpointRepository } from 'src/repositories/sync-checkpoint.repository.js';
-import { SyncRepository } from 'src/repositories/sync.repository.js';
+import { SyncRepository, type SyncQueryOptions } from 'src/repositories/sync.repository.js';
 import { TagRepository } from 'src/repositories/tag.repository.js';
 import { TrashRepository } from 'src/repositories/trash.repository.js';
 import { UserRepository } from 'src/repositories/user.repository.js';
@@ -280,15 +281,22 @@ describe('SQLite library repositories', () => {
       ],
       ownerId,
     );
-    const options = { userId: viewerId, nowId: 'ffffffff-ffff-ffff-ffff-ffffffffffff' };
-    const { nowId } = await checkpoints.getNow();
-    expect(nowId).toMatch(/^[a-f0-9-]{14}7/);
-    const updates = await Array.fromAsync(sync.album.getUpserts(options));
+    const read = async <T>(query: (options: SyncQueryOptions) => AsyncIterable<T>) => {
+      await using trx = new TransactionHandle(await db.startTransaction().execute());
+      const { nowId } = await checkpoints.getNow(trx);
+      expect(nowId).toMatch(/^[a-f0-9-]{14}7/);
+      const rows = await Array.fromAsync(
+        query({ trx, userId: viewerId, nowId: 'ffffffff-ffff-ffff-ffff-ffffffffffff' }),
+      );
+      await trx.commit();
+      return rows;
+    };
+    const updates = await read((options) => sync.album.getUpserts(options));
     expect(updates).toMatchObject([{ id: album.id, name: 'Trip' }]);
     const type = SyncEntityType.AlbumV1;
     const ack = { type, updateId: updates[0].updateId };
-    expect(await Array.fromAsync(sync.album.getUpserts({ ...options, ack }))).toEqual([]);
-    expect(await Array.fromAsync(sync.albumAsset.getCreates(options))).toMatchObject([
+    expect(await read((options) => sync.album.getUpserts({ ...options, ack }))).toEqual([]);
+    expect(await read((options) => sync.albumAsset.getCreates(options))).toMatchObject([
       { id: assetId, isFavorite: false },
     ]);
     const { id: sessionId } = await sessions.create({ userId: viewerId, token: Buffer.from('sync') });
@@ -298,13 +306,13 @@ describe('SQLite library repositories', () => {
     await sessions.resetSyncProgress(sessionId);
     expect(await checkpoints.getAll(sessionId)).toEqual([]);
     await new AlbumUserRepository(db).delete({ albumId: album.id, userId: viewerId });
-    expect(await Array.fromAsync(sync.album.getDeletes(options))).toMatchObject([{ albumId: album.id }]);
+    expect(await read((options) => sync.album.getDeletes(options))).toMatchObject([{ albumId: album.id }]);
     await db
       .updateTable('album_audit')
       .set({ deletedAt: new Date(0) })
       .execute();
     await sync.album.cleanupAuditTable(30);
-    expect(await Array.fromAsync(sync.album.getDeletes(options))).toEqual([]);
+    expect(await read((options) => sync.album.getDeletes(options))).toEqual([]);
   });
 
   it('round-trips library paths, counts stored bytes and restores or empties trash', async () => {

@@ -30,6 +30,26 @@ export class ClusterGroupRepository {
 
   @GenerateSql({ params: [{ clusterGroupId: DummyValue.UUID, userId: DummyValue.UUID }] })
   createRequest(request: Insertable<ClusterGroupRequestTable>) {
+    if (process.env.IMMICH_MEDIA_BUCKET) {
+      return this.db.transaction().execute(async (trx) => {
+        const inserted = await trx
+          .insertInto('cluster_group_request')
+          .values(request)
+          .onConflict((oc) => oc.columns(['clusterGroupId', 'userId']).doNothing())
+          .returningAll()
+          .executeTakeFirst();
+        if (inserted) {
+          return { ...inserted, isInserted: true };
+        }
+        const existing = await trx
+          .selectFrom('cluster_group_request')
+          .selectAll()
+          .where('clusterGroupId', '=', request.clusterGroupId)
+          .where('userId', '=', request.userId)
+          .executeTakeFirst();
+        return existing ? { ...existing, isInserted: false } : undefined;
+      });
+    }
     return this.db
       .insertInto('cluster_group_request')
       .values(request)

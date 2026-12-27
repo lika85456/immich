@@ -1,12 +1,19 @@
 import { Injectable } from '@nestjs/common';
-import { sql, type Kysely, type OrderByDirection, type Selectable, type ShallowDehydrateObject } from 'kysely';
+import {
+  expressionBuilder,
+  sql,
+  type Kysely,
+  type OrderByDirection,
+  type Selectable,
+  type ShallowDehydrateObject,
+} from 'kysely';
 import { InjectKysely } from 'nestjs-kysely';
 import z from 'zod';
 import { columns } from 'src/database.js';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { MapAsset } from 'src/dtos/asset-response.dto.js';
-import { SearchFilter, SearchOrder } from 'src/dtos/search.dto.js';
-import { AssetStatus, AssetType, AssetVisibility, VectorIndex } from 'src/enum.js';
+import { DEFAULT_SEARCH_ORDER, SearchFilter, SearchOrder } from 'src/dtos/search.dto.js';
+import { AssetOrder, AssetStatus, AssetType, AssetVisibility, SearchOrderField, VectorIndex } from 'src/enum.js';
 import { probes } from 'src/repositories/database.repository.js';
 import { DB } from 'src/schema/index.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
@@ -14,6 +21,7 @@ import type { GeodataPlacesTable } from 'src/schema/tables/geodata-places.table.
 import { embeddingSize } from 'src/sqlite/search.js';
 import {
   anyUuid,
+  asUuid,
   embeddingDistance,
   runVectorSearch,
   searchAssetBuilder,
@@ -23,9 +31,9 @@ import {
   searchSmartV3Examples,
   searchStatisticsV3Examples,
   withExifInner,
-  withSearchOrder,
 } from 'src/utils/database.js';
-import { paginationHelper, type PaginationOptions } from 'src/utils/pagination.js';
+import { paginationHelper, type CursorPaginationOptions } from 'src/utils/pagination.js';
+import { MetadataCursor, SmartCursor } from 'src/utils/search-cursor.js';
 
 export interface SearchAssetIdOptions {
   checksum?: Buffer;
@@ -211,6 +219,13 @@ export interface GetCameraLensModelsOptions {
   make?: string;
   model?: string;
 }
+
+const searchOrderColumns = {
+  [SearchOrderField.FileCreatedAt]: { column: 'asset.fileCreatedAt', exif: false },
+  [SearchOrderField.LocalDateTime]: { column: 'asset.localDateTime', exif: false },
+  [SearchOrderField.FileSizeInBytes]: { column: 'asset_exif.fileSizeInByte', exif: true },
+  [SearchOrderField.Rating]: { column: 'asset_exif.rating', exif: true },
+} as const;
 
 @Injectable()
 export class SearchRepository {
@@ -597,11 +612,36 @@ export class SearchRepository {
 
   // TODO(v4): drop the V3 suffix once the legacy methods are removed
   @GenerateSql(...searchMetadataV3Examples)
-  async searchMetadataV3(pagination: PaginationOptions, options: AssetSearchBuilderV3Options, scope: AssetSearchScope) {
-    const items = await withSearchOrder(searchAssetBuilder(this.db, options, scope), options.order)
+  async searchMetadataV3(
+    pagination: CursorPaginationOptions<MetadataCursor>,
+    options: AssetSearchBuilderV3Options,
+    scope: AssetSearchScope,
+  ) {
+    const { cursor } = pagination;
+    const { field, direction } = options.order ?? DEFAULT_SEARCH_ORDER;
+    const { column, exif } = searchOrderColumns[field];
+    const op = direction === AssetOrder.Asc ? '>' : '<';
+    const eb = expressionBuilder<DB, 'asset' | 'asset_exif'>();
+    const items = await searchAssetBuilder(this.db, options, scope)
       .select(columns.searchAsset)
+      .$if(exif, (qb) => qb.leftJoin('asset_exif', 'asset.id', 'asset_exif.assetId').select(column))
+      .$if(!!cursor, (qb) => {
+        const { value, id } = cursor!;
+        if (value === null) {
+          return qb.where(eb.and([eb(column, 'is', null), eb('asset.id', op, asUuid(id))]));
+        }
+
+        const after = eb(eb.refTuple(column, 'asset.id'), op, eb.tuple(value, asUuid(id)));
+        return qb.where(exif ? eb.or([after, eb(column, 'is', null)]) : after);
+      })
+      .orderBy(eb.ref(column), (ob) => {
+        const ordered = direction === AssetOrder.Asc ? ob.asc() : ob.desc();
+        // nulls last: assets without an asset_exif row would otherwise lead descending results
+        return exif ? ordered.nullsLast() : ordered;
+      })
+      // id tie-break for deterministic pagination
+      .orderBy('asset.id', direction)
       .limit(pagination.take + 1)
-      .offset(pagination.skip ?? 0)
       .execute();
     return paginationHelper(items, pagination.take);
   }
@@ -623,20 +663,21 @@ export class SearchRepository {
   // TODO(v4): drop the V3 suffix once the legacy methods are removed
   @GenerateSql(...searchSmartV3Examples)
   searchSmartV3(
-    pagination: PaginationOptions,
+    pagination: CursorPaginationOptions<SmartCursor>,
     options: Omit<AssetSearchBuilderV3Options, 'order'> & { embedding: string },
     scope: AssetSearchScope,
   ) {
+    const { cursor } = pagination;
     return runVectorSearch(this.db, probes[VectorIndex.Clip], async (trx) => {
+      const distance = embeddingDistance('smart_search', options.embedding);
       const items = await searchAssetBuilder(trx, options, scope)
         .select(columns.searchAsset)
+        .select(distance.as('distance'))
         .innerJoin('smart_search', 'asset.id', 'smart_search.assetId')
-        .orderBy(embeddingDistance('smart_search', options.embedding), (ob) =>
-          process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob,
-        )
-        .orderBy('asset.id', 'asc')
+        .$if(!!cursor, (qb) => qb.where(distance, '>', cursor!.distance))
+        .orderBy(distance, (ob) => (process.env.IMMICH_MEDIA_BUCKET ? ob.nullsLast() : ob))
+        .$if(!!process.env.IMMICH_MEDIA_BUCKET, (qb) => qb.orderBy('asset.id', 'asc'))
         .limit(pagination.take + 1)
-        .offset(pagination.skip ?? 0)
         .execute();
       return paginationHelper(items, pagination.take);
     });

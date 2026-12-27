@@ -1,3 +1,4 @@
+import { imageDimensions } from '@immich/native-core';
 import express from 'express';
 import { createHash } from 'node:crypto';
 import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -6,10 +7,9 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
-import sharp from 'sharp';
 import request from 'supertest';
 import { vi } from 'vitest';
-import { CacheControl, Colorspace, ImageFormat } from 'src/enum.js';
+import { CacheControl, Colorspace, ImageEffort, ImageFormat } from 'src/enum.js';
 import type { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { MediaBucket } from 'src/repositories/media-bucket.js';
 
@@ -141,34 +141,34 @@ describe(MediaBucket.name, () => {
   const logger = { setContext: vi.fn(), debug: vi.fn(), error: vi.fn() } as unknown as LoggingRepository;
 
   it(
-    'processes a cold original with Sharp and publishes the derivative before returning',
+    'processes a cold original with the native decoder and publishes the derivative before returning',
     { timeout: 30_000 },
     async () => {
       const { MediaRepository } = await import('src/repositories/media.repository.js');
       const { StorageRepository } = await import('src/repositories/storage.repository.js');
       const storage = new StorageRepository(logger);
       const media = new MediaRepository(logger);
-      const original = await sharp({ create: { width: 48, height: 48, channels: 3, background: 'red' } })
-        .jpeg()
-        .toBuffer();
+      const original = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="red"/></svg>',
+      );
       await storage.createFile(source, original);
-      const input = await media.decodeImage(source, { colorspace: Colorspace.Srgb, processInvalidImages: false });
+      using input = await media.decodeImage(source, { profile: Colorspace.Srgb, strict: true });
       const output = join(root, 'thumbs', 'asset.jpeg');
       await media.generateThumbnail(
         input,
         {
-          colorspace: Colorspace.Srgb,
-          processInvalidImages: false,
           size: 12,
           format: ImageFormat.Jpeg,
           quality: 80,
+          effort: ImageEffort.Medium,
+          progressive: false,
           decodingTier: 0,
         },
         output,
       );
       await expect(readFile(output)).rejects.toMatchObject({ code: 'ENOENT' });
-      const metadata = await sharp(await storage.readFile(output)).metadata();
-      expect(metadata).toMatchObject({ width: 12, height: 12, format: 'jpeg' });
+      const metadata = await imageDimensions(await storage.readFile(output));
+      expect(metadata).toMatchObject({ width: 12, height: 12 });
       const target = join(root, 'library', 'moved.jpeg');
       await storage.rename(source, target);
       expect(await storage.checkFileExists(source)).toBe(false);

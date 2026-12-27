@@ -2,35 +2,69 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export type ColumnKind = 'string' | 'number' | 'boolean' | 'date' | 'buffer' | 'json' | 'array' | 'vector';
 
+function upgradeV1(db: DatabaseSync) {
+  const changed = ['album', 'asset_video', 'auth_challenge', 'session_sync_checkpoint'];
+  const statements = initialSchema.split(';').map((sql) => sql.trim());
+  for (const table of changed) {
+    const fields = db.prepare(`PRAGMA table_info("${table}")`).all().map(({ name }) => `"${name}"`).join(', ');
+    db.exec(`CREATE TEMP TABLE old_rows AS SELECT * FROM "${table}"; DROP TABLE "${table}"`);
+    db.exec(statements.find((sql) => sql.startsWith(`CREATE TABLE "${table}" (`))!);
+    const video = table === 'asset_video';
+    db.exec(`INSERT INTO "${table}" (${fields}${video ? ', timeBaseNum, isFragmented' : ''})
+      SELECT ${fields}${video ? ", 1, formatLongName = 'QuickTime / MOV' AND frameCount = 0" : ''} FROM old_rows;
+      DROP TABLE old_rows`);
+  }
+  db.exec('DROP INDEX asset_originalPath_libraryId_idx');
+  for (const statement of statements) {
+    if (
+      statement.startsWith('CREATE TABLE "asset_upload"') ||
+      statement.startsWith('CREATE INDEX "asset_libraryId_originalPath_idx"') ||
+      (/^CREATE (UNIQUE )?INDEX /.test(statement) &&
+        [...changed, 'asset_upload'].some((table) => statement.includes(` ON "${table}" `)))
+    ) {
+      db.exec(statement);
+    }
+  }
+}
+
 export function initializeSchema(db: DatabaseSync): void {
-  db.exec('PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON');
+  db.exec('PRAGMA foreign_keys = OFF; PRAGMA recursive_triggers = ON');
   db.exec('BEGIN IMMEDIATE');
   try {
     const version = db.prepare('PRAGMA user_version').get()!.user_version;
     if (version === 0) {
       db.exec(initialSchema);
+    } else if (version === 1) {
+      upgradeV1(db);
+    } else if (version !== 2) {
+      throw new Error(`Unsupported Immich SQLite schema version ${version}`);
+    }
+    if (version !== 2) {
       for (const table of updatedTables) {
         const condition =
           table === 'asset_face'
             ? 'AND (OLD.ownerId, OLD.assetVisibility, OLD.assetDeletedAt) IS (NEW.ownerId, NEW.assetVisibility, NEW.assetDeletedAt)'
             : '';
         db.exec(`
-          CREATE TRIGGER "${table}_updatedAt" AFTER UPDATE ON "${table}"
+          CREATE TRIGGER IF NOT EXISTS "${table}_updatedAt" AFTER UPDATE ON "${table}"
           WHEN OLD.updateId IS NEW.updateId ${condition}
           BEGIN
             UPDATE "${table}" SET updatedAt = now(), updateId = immich_uuid_v7() WHERE rowid = NEW.rowid;
           END;
         `);
       }
-      db.exec(triggers);
-      db.exec('PRAGMA user_version = 1');
-    } else if (version !== 1) {
-      throw new Error(`Unsupported Immich SQLite schema version ${version}`);
+      db.exec(triggers.replaceAll('CREATE TRIGGER ', 'CREATE TRIGGER IF NOT EXISTS '));
+      if (db.prepare('PRAGMA foreign_key_check').get()) {
+        throw new Error('Foreign key violation during SQLite migration');
+      }
+      db.exec('PRAGMA user_version = 2');
     }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
 }
 
@@ -192,6 +226,7 @@ export const columnTypes: Record<string, Record<string, ColumnKind>> = {
     description: 'string',
     deletedAt: 'date',
     isActivityEnabled: 'boolean',
+    isPinned: 'boolean',
     order: 'string',
     updateId: 'string',
   },
@@ -364,11 +399,29 @@ export const columnTypes: Record<string, Record<string, ColumnKind>> = {
     updateId: 'string',
   },
   asset_ocr_audit: { id: 'string', assetId: 'string', deletedAt: 'date' },
+  asset_upload: {
+    id: 'string',
+    ownerId: 'string',
+    sharedLinkId: 'string',
+    livePhotoVideoId: 'string',
+    size: 'number',
+    fileCreatedAt: 'date',
+    fileModifiedAt: 'date',
+    createdAt: 'date',
+    visibility: 'string',
+    isFavorite: 'boolean',
+    checksum: 'buffer',
+    path: 'string',
+    originalFileName: 'string',
+    sidecarPath: 'string',
+    iCloudId: 'string',
+  },
   asset_video: {
     assetId: 'string',
     bitrate: 'number',
     frameCount: 'number',
     timeBase: 'number',
+    timeBaseNum: 'number',
     index: 'number',
     profile: 'number',
     level: 'number',
@@ -382,12 +435,14 @@ export const columnTypes: Record<string, Record<string, ColumnKind>> = {
     formatName: 'string',
     formatLongName: 'string',
     pixelFormat: 'string',
+    isFragmented: 'boolean',
   },
   auth_challenge: {
     id: 'string',
     type: 'string',
     challenge: 'string',
     userId: 'string',
+    codeChallenge: 'string',
     createdAt: 'date',
     expiresAt: 'date',
   },
@@ -570,6 +625,7 @@ export const columnTypes: Record<string, Record<string, ColumnKind>> = {
     updatedAt: 'date',
     ack: 'string',
     updateId: 'string',
+    isPendingReset: 'boolean',
   },
   shared_link: {
     id: 'string',
@@ -741,6 +797,7 @@ CREATE TABLE "album" (
   "description" TEXT,
   "deletedAt" TEXT,
   "isActivityEnabled" INTEGER NOT NULL DEFAULT true CHECK ("isActivityEnabled" IN (0, 1)),
+  "isPinned" INTEGER NOT NULL DEFAULT false CHECK ("isPinned" IN (0, 1)),
   "order" TEXT NOT NULL DEFAULT 'desc',
   "updateId" TEXT NOT NULL DEFAULT (immich_uuid_v7()),
   CONSTRAINT "album_albumThumbnailAssetId_fkey" FOREIGN KEY ("albumThumbnailAssetId") REFERENCES "asset" ("id") ON UPDATE CASCADE ON DELETE SET NULL,
@@ -874,12 +931,12 @@ CREATE INDEX "asset_fileCreatedAt_idx" ON "asset" ("fileCreatedAt");
 CREATE INDEX "asset_id_stackId_idx" ON "asset" ("id", "stackId");
 CREATE INDEX "asset_id_timeline_notDeleted_idx" ON "asset" ("id") WHERE visibility = 'timeline' AND "deletedAt" IS NULL;
 CREATE INDEX "asset_libraryId_idx" ON "asset" ("libraryId");
+CREATE INDEX "asset_libraryId_originalPath_idx" ON "asset" ("libraryId", "originalPath", "id", "isOffline", "isExternal", "status", "fileModifiedAt");
 CREATE INDEX "asset_livePhotoVideoId_idx" ON "asset" ("livePhotoVideoId");
 CREATE INDEX "asset_localDateTime_idx" ON "asset" (date("localDateTime"));
 CREATE INDEX "asset_localDateTime_month_idx" ON "asset" (strftime('%Y-%m', "localDateTime"));
 CREATE INDEX "asset_originalFileName_idx" ON "asset" ("originalFileName");
 CREATE INDEX "asset_originalFilename_trigram_idx" ON "asset" (originalFileName COLLATE NOCASE);
-CREATE INDEX "asset_originalPath_libraryId_idx" ON "asset" ("originalPath", "libraryId");
 CREATE INDEX "asset_ownerId_idx" ON "asset" ("ownerId");
 CREATE UNIQUE INDEX "asset_ownerId_libraryId_checksum_idx" ON "asset" ("ownerId", "libraryId", "checksum") WHERE "libraryId" IS NOT NULL;
 CREATE INDEX "asset_ownerId_updateId_idx" ON "asset" ("ownerId", "updateId");
@@ -1109,11 +1166,35 @@ CREATE TABLE "asset_ocr_audit" (
 CREATE INDEX "asset_ocr_audit_assetId_idx" ON "asset_ocr_audit" ("assetId");
 CREATE INDEX "asset_ocr_audit_deletedAt_idx" ON "asset_ocr_audit" ("deletedAt");
 
+CREATE TABLE "asset_upload" (
+  "id" TEXT NOT NULL,
+  "ownerId" TEXT NOT NULL,
+  "sharedLinkId" TEXT,
+  "livePhotoVideoId" TEXT,
+  "size" INTEGER NOT NULL,
+  "fileCreatedAt" TEXT NOT NULL,
+  "fileModifiedAt" TEXT NOT NULL,
+  "createdAt" TEXT NOT NULL DEFAULT (now()),
+  "visibility" TEXT NOT NULL DEFAULT 'timeline' CHECK ("visibility" IN ('archive', 'timeline', 'hidden', 'locked')),
+  "isFavorite" INTEGER NOT NULL DEFAULT false CHECK ("isFavorite" IN (0, 1)),
+  "checksum" BLOB NOT NULL,
+  "path" TEXT NOT NULL,
+  "originalFileName" TEXT NOT NULL,
+  "sidecarPath" TEXT,
+  "iCloudId" TEXT,
+  CONSTRAINT "asset_upload_ownerId_fkey" FOREIGN KEY ("ownerId") REFERENCES "user" ("id") ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT "asset_upload_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "asset_upload_sharedLinkId_fkey" FOREIGN KEY ("sharedLinkId") REFERENCES "shared_link" ("id") ON UPDATE CASCADE ON DELETE SET NULL
+) STRICT;
+CREATE UNIQUE INDEX "asset_upload_ownerId_checksum_idx" ON "asset_upload" ("ownerId", "checksum");
+CREATE INDEX "asset_upload_sharedLinkId_idx" ON "asset_upload" ("sharedLinkId");
+
 CREATE TABLE "asset_video" (
   "assetId" TEXT NOT NULL,
   "bitrate" INTEGER NOT NULL,
   "frameCount" INTEGER NOT NULL,
   "timeBase" INTEGER NOT NULL,
+  "timeBaseNum" INTEGER NOT NULL,
   "index" INTEGER NOT NULL,
   "profile" INTEGER,
   "level" INTEGER,
@@ -1127,6 +1208,7 @@ CREATE TABLE "asset_video" (
   "formatName" TEXT NOT NULL,
   "formatLongName" TEXT NOT NULL,
   "pixelFormat" TEXT NOT NULL,
+  "isFragmented" INTEGER NOT NULL DEFAULT false CHECK ("isFragmented" IN (0, 1)),
   CONSTRAINT "asset_video_assetId_fkey" FOREIGN KEY ("assetId") REFERENCES "asset" ("id") ON UPDATE NO ACTION ON DELETE CASCADE,
   CONSTRAINT "asset_video_pkey" PRIMARY KEY ("assetId")
 ) STRICT;
@@ -1136,6 +1218,7 @@ CREATE TABLE "auth_challenge" (
   "type" TEXT NOT NULL,
   "challenge" TEXT NOT NULL,
   "userId" TEXT,
+  "codeChallenge" TEXT,
   "createdAt" TEXT NOT NULL DEFAULT (now()),
   "expiresAt" TEXT NOT NULL,
   CONSTRAINT "auth_challenge_challenge_uq" UNIQUE ("challenge"),
@@ -1524,6 +1607,7 @@ CREATE TABLE "session_sync_checkpoint" (
   "updatedAt" TEXT NOT NULL DEFAULT (now()),
   "ack" TEXT NOT NULL,
   "updateId" TEXT NOT NULL DEFAULT (immich_uuid_v7()),
+  "isPendingReset" INTEGER NOT NULL DEFAULT false CHECK ("isPendingReset" IN (0, 1)),
   CONSTRAINT "session_sync_checkpoint_pkey" PRIMARY KEY ("sessionId", "type"),
   CONSTRAINT "session_sync_checkpoint_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "session" ("id") ON UPDATE CASCADE ON DELETE CASCADE
 ) STRICT;
