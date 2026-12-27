@@ -15,6 +15,20 @@ function upgradeV1(db: DatabaseSync) {
       DROP TABLE old_rows`);
   }
   db.exec('DROP INDEX asset_originalPath_libraryId_idx');
+  db.exec(`
+    INSERT INTO system_metadata (key, value)
+      SELECT 'setup', '{"isComplete":true}' WHERE EXISTS (SELECT 1 FROM user)
+      ON CONFLICT (key) DO NOTHING;
+    INSERT INTO system_metadata (key, value)
+      SELECT 'system-config', '{"machineLearning":{"clip":{"modelName":"ViT-B-32__openai"}}}'
+      WHERE EXISTS (SELECT 1 FROM user)
+      ON CONFLICT (key) DO UPDATE SET value = json_set(value, '$.machineLearning.clip.modelName', 'ViT-B-32__openai')
+      WHERE json_extract(value, '$.machineLearning.clip.modelName') IS NULL;
+    UPDATE system_metadata SET value = json_remove(value, '$.backup.beta') WHERE key = 'system-config';
+    UPDATE api_key SET permissions = (
+      SELECT json_group_array(value) FROM json_each(permissions) WHERE value <> 'asset.replace'
+    ) WHERE EXISTS (SELECT 1 FROM json_each(permissions) WHERE value = 'asset.replace');
+  `);
   for (const statement of statements) {
     if (
       statement.startsWith('CREATE TABLE "asset_upload"') ||

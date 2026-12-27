@@ -50,6 +50,7 @@ describe('SQLite schema', () => {
     `);
     initializeSchema(db);
     expect(schema()).toEqual(expected);
+    expect(one("SELECT value FROM system_metadata WHERE key = 'setup'")).toEqual({ value: '{"isComplete":true}' });
     expect(one('SELECT id, isPinned FROM album')).toEqual({ id: 'photos', isPinned: 0 });
     expect(one('SELECT albumId, assetId FROM album_asset')).toEqual({ albumId: 'photos', assetId: 'a' });
     expect(one('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });

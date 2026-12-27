@@ -6,7 +6,6 @@ import { type AuthDto } from 'src/dtos/auth.dto.js';
 import {
   ChunkedUploadFinishDto,
   ChunkedUploadHeaderDto,
-  ChunkedUploadHeaderSchema,
   ChunkedUploadParamDto,
   ChunkedUploadSizeDto,
 } from 'src/dtos/chunked-upload.dto.js';
@@ -49,12 +48,6 @@ export class ChunkedUploadController {
   }
 
   private append(auth: AuthDto, id: string, headers: ChunkedUploadHeaderDto, req: Request, sidecar: boolean) {
-    const parsed = ChunkedUploadHeaderSchema.safeParse(headers);
-    if (!parsed.success) {
-      throw new BadRequestException({ message: 'Validation failed', errors: parsed.error.issues });
-    }
-    headers = parsed.data;
-
     // a JSON or form body would already be consumed by the body parsers
     if (req.is('application/octet-stream') === false) {
       throw new BadRequestException('Content-Type must be application/octet-stream');

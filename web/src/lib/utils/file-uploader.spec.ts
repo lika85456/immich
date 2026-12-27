@@ -95,7 +95,8 @@ describe('fileUploader error handling', () => {
     expect(item.state).toBe(UploadState.DONE);
     expect(uploadRequest).toHaveBeenCalled();
     expect(api.checkBulkUpload).toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(/Error calculating sha1/);
+    expect(logger.error).toHaveBeenCalledWith(/Error checking duplicates for/);
+    expect(logger.error).not.toHaveBeenCalledWith(/Error calculating sha1/);
     expect(logger.error).not.toHaveBeenCalledWith(/handleError/);
   });
 
