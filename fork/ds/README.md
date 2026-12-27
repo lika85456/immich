@@ -60,6 +60,8 @@ fork/ds/deploy.sh web web/build immich.example.org 'runner-a*,runner-b*'
 
 The web step checks that signup is complete. Point the hostname at the stack's Cloudflare Tunnel using a proxied DNS record. Set the external domain in Immich administration to the public HTTPS origin. Confirm that login and `/api/server/ping` work. Keep the bucket and both machines private.
 
+For the v4 resumable upload API set the maximum append size under upload settings to 8,388,608 bytes. Confirm that an OPTIONS request to `/api/uploads` advertises `max-append-size=8388608`. Keep clients on requests below the proxy limit. The fork web app and CLI split files at 90 MiB. The Worker forwards final responses including the resumable 201 Location. If the connection drops before that response, the client may need to restart the first request.
+
 ## Configuration
 
 Two new bindings are required in this deployment.
@@ -72,6 +74,8 @@ Two new bindings are required in this deployment.
 Existing settings are set in the [entrypoint](image/start.sh) or [deployment script](deploy.sh). DS supplies PORT and DS_BINDINGS. The entrypoint sets IMMICH_PORT from PORT, sets IMMICH_MEDIA_LOCATION to /data, and appends /main/ to the IMMICH_MACHINE_LEARNING_URL machine binding. The script sets the request timeout, log level and repository and source metadata. The private inference image listens on port 8080 with three request threads and three intra-op threads. No public bucket URL or static S3 key is needed.
 
 ## Operations
+
+Before upgrading from 3.4.2, save a verified database snapshot and a separate copy of the media. On startup the v4 server upgrades SQLite schema 1 to 2 in a transaction. It preserves the setup flag and existing CLIP selection. Check that the server reports an initialized instance before opening public traffic. Restoring a schema 1 snapshot requires the matching older server in isolation before upgrading again.
 
 For code updates rebuild from a clean commit, push that revision and rerun the core and web steps with matching bundles. Update the existing template in place. Do not create a second writer or delete the machine. Keep the previous OCI bundle and matching web build for rollback. Deploy the earlier revision only when it supports the current SQLite schema. Check the Core machine, public ping, release metadata and failed job counters after an update.
 
